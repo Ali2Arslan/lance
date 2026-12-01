@@ -6228,21 +6228,31 @@ mod tests {
         let a = dataset.schema().field("a").unwrap().id;
         let b = dataset.schema().field("b").unwrap().id;
 
-        let index = dataset
-            .create_index(&["a", "b"], IndexType::Scalar, None, &params, false)
+        // The test plugin is not registered at process start, so `execute`
+        // cannot list the index it commits; commit the built index directly.
+        let index = CreateIndexBuilder::new(&mut dataset, &["a", "b"], IndexType::Scalar, &params)
+            .execute_uncommitted()
             .await
             .unwrap();
         assert_eq!(index.name, "a_b_idx");
         assert_eq!(index.fields, [a, b]);
+        let transaction = TransactionBuilder::new(
+            index.dataset_version,
+            Operation::CreateIndex {
+                new_indices: vec![index],
+                removed_indices: vec![],
+            },
+        )
+        .build();
+        dataset
+            .apply_commit(transaction, &Default::default(), &Default::default())
+            .await
+            .unwrap();
 
-        let error = dataset
-            .create_index(
-                &["b", "a"],
-                IndexType::Scalar,
-                Some("a_b_idx".to_string()),
-                &params,
-                true,
-            )
+        let error = CreateIndexBuilder::new(&mut dataset, &["b", "a"], IndexType::Scalar, &params)
+            .name("a_b_idx".to_string())
+            .replace(true)
+            .execute_uncommitted()
             .await
             .unwrap_err();
         assert!(
@@ -6252,8 +6262,8 @@ mod tests {
             "{error}"
         );
 
-        let index = dataset
-            .create_index(&["b", "a"], IndexType::Scalar, None, &params, false)
+        let index = CreateIndexBuilder::new(&mut dataset, &["b", "a"], IndexType::Scalar, &params)
+            .execute_uncommitted()
             .await
             .unwrap();
         assert_eq!(index.name, "b_a_idx");

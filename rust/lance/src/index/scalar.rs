@@ -3543,7 +3543,9 @@ mod tests {
 
     /// Stores the training data it receives in [`KEY_COLUMNS_TRAINING_FILE`]
     /// so a test reads back exactly what Lance sent it. Its index is never
-    /// opened. It asks for row addresses, or for row ids with the params
+    /// opened, and Lance lists only indices whose plugin was registered at
+    /// process start, so tests read the index `execute_uncommitted` returns.
+    /// It asks for row addresses, or for row ids with the params
     /// `{"row_ids": true}`. The params `{"value_layout": true}` and
     /// `{"sort_by_value": true}` make it ask for training data Lance cannot
     /// serve for key columns.
@@ -3746,15 +3748,6 @@ mod tests {
         dataset
     }
 
-    async fn key_columns_index(dataset: &Dataset) -> IndexMetadata {
-        let indices = dataset.load_indices().await.unwrap();
-        indices
-            .iter()
-            .find(|index| index.name == "keys")
-            .unwrap()
-            .clone()
-    }
-
     /// What the plugin recorded about its training request and data, and a
     /// reader of the rows it received with the columns in their order.
     async fn received_training_data(
@@ -3796,17 +3789,11 @@ mod tests {
             index_type: "keycolumnstest".to_string(),
             params: Some(params.to_string()),
         };
-        dataset
-            .create_index(
-                columns,
-                IndexType::Scalar,
-                Some("keys".to_string()),
-                &params,
-                false,
-            )
+        let index = dataset
+            .create_index_builder(columns, IndexType::Scalar, &params)
+            .execute_uncommitted()
             .await
             .unwrap();
-        let index = key_columns_index(&dataset).await;
         let field_ids = columns
             .iter()
             .map(|column| dataset.schema().field(column).unwrap().id)
@@ -3893,17 +3880,16 @@ mod tests {
     #[tokio::test]
     async fn key_columns_training_without_training_gets_empty_key_columns() {
         let mut dataset = key_columns_dataset().await;
-        dataset
+        let index = dataset
             .create_index_builder(
                 &["b", "s.a"],
                 IndexType::Scalar,
                 &ScalarIndexParams::new("keycolumnstest".to_string()),
             )
-            .name("keys".to_string())
             .train(false)
+            .execute_uncommitted()
             .await
             .unwrap();
-        let index = key_columns_index(&dataset).await;
         assert!(index.fragment_bitmap.as_ref().unwrap().is_empty());
 
         let (details, reader) = received_training_data(&dataset, &index).await;
