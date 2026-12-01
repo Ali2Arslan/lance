@@ -28,7 +28,9 @@ use lance_index::{
     scalar::{
         CreatedIndex, IndexStore, RowIdRemapper, ScalarIndex, ScalarIndexParams,
         expression::{SargableQueryParser, ScalarQueryParser},
-        registry::{BasicTrainer, ScalarIndexPlugin, TrainingRequest},
+        registry::{
+            BasicTrainer, ScalarIndexPlugin, TrainingCriteria, TrainingInputLayout, TrainingRequest,
+        },
         seed::{IndexSeedWriter, SEED_META_KEY_PREFIX},
         zonemap::{ZoneMapIndexPlugin, ZoneMapSeedVersion, ZoneMapSeedWriter},
     },
@@ -59,6 +61,7 @@ const ROWS_PER_ZONE: u64 = 2;
 // Every test registers before its first dataset operation, even when tests run concurrently.
 static REGISTRATION: LazyLock<()> = LazyLock::new(|| {
     register_scalar_index_plugin::<ExampleIndexDetails, ExampleIndexPlugin>().unwrap();
+    register_scalar_index_plugin::<KeyColumnsIndexDetails, KeyColumnsIndexPlugin>().unwrap();
 });
 
 #[async_trait]
@@ -159,6 +162,124 @@ impl ScalarIndexPlugin for ExampleIndexPlugin {
             ZoneMapSeedWriter::new(field_path, ROWS_PER_ZONE, data_type.clone())?
                 .with_version(ZoneMapSeedVersion::V0),
         )))
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct KeyColumnsIndexDetails {}
+
+impl Name for KeyColumnsIndexDetails {
+    const NAME: &'static str = "KeyColumnsIndexDetails";
+    const PACKAGE: &'static str = "example.index";
+}
+
+/// ZoneMap's training request, asking for every key column instead of one value.
+struct KeyColumnsTrainingRequest(Box<dyn TrainingRequest>);
+
+impl TrainingRequest for KeyColumnsTrainingRequest {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn criteria(&self) -> &TrainingCriteria {
+        self.0.criteria()
+    }
+
+    fn input_layout(&self) -> TrainingInputLayout {
+        TrainingInputLayout::KeyColumns
+    }
+}
+
+/// Keyed on several columns. It zones the first key with ZoneMap, which reads
+/// the first column and finds `_rowaddr` by name.
+#[derive(Debug, Default)]
+struct KeyColumnsIndexPlugin;
+
+#[async_trait]
+impl BasicTrainer for KeyColumnsIndexPlugin {
+    fn new_training_request(
+        &self,
+        params: &str,
+        field: &Field,
+    ) -> Result<Box<dyn TrainingRequest>> {
+        self.new_training_request_for_fields(params, std::slice::from_ref(field))
+    }
+
+    fn new_training_request_for_fields(
+        &self,
+        params: &str,
+        fields: &[Field],
+    ) -> Result<Box<dyn TrainingRequest>> {
+        let [first, ..] = fields else {
+            return Err(Error::invalid_input("needs at least one key column"));
+        };
+        Ok(Box::new(KeyColumnsTrainingRequest(
+            ZoneMapIndexPlugin.new_training_request(params, first)?,
+        )))
+    }
+
+    async fn train_index(
+        &self,
+        data: SendableRecordBatchStream,
+        index_store: &dyn IndexStore,
+        request: Box<dyn TrainingRequest>,
+        fragment_ids: Option<Vec<u32>>,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        let request = (request as Box<dyn std::any::Any>)
+            .downcast::<KeyColumnsTrainingRequest>()
+            .expect("the request this plugin made");
+        let mut created = ZoneMapIndexPlugin
+            .train_index(data, index_store, request.0, fragment_ids, progress)
+            .await?;
+        created.index_details = prost_types::Any::from_msg(&KeyColumnsIndexDetails {})?;
+        Ok(created)
+    }
+}
+
+#[async_trait]
+impl ScalarIndexPlugin for KeyColumnsIndexPlugin {
+    fn basic_trainer(&self) -> Option<&dyn BasicTrainer> {
+        Some(self)
+    }
+
+    fn name(&self) -> &str {
+        "KeyColumns"
+    }
+
+    fn provides_exact_answer(&self) -> bool {
+        false
+    }
+
+    fn version(&self) -> u32 {
+        ZoneMapIndexPlugin.version()
+    }
+
+    fn new_query_parser(
+        &self,
+        _index_name: String,
+        _index_details: &prost_types::Any,
+    ) -> Option<Box<dyn ScalarQueryParser>> {
+        None
+    }
+
+    async fn load_index(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        index_details: &prost_types::Any,
+        index_version: u32,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        ZoneMapIndexPlugin
+            .load_index(
+                index_store,
+                index_details,
+                index_version,
+                frag_reuse_index,
+                cache,
+            )
+            .await
     }
 }
 
@@ -444,6 +565,54 @@ async fn register_only_external_index_can_be_reopened(#[case] rows: usize) {
     assert!(metadata.fragment_bitmap.as_ref().unwrap().is_empty());
     reopened
         .open_scalar_index("value", &metadata.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn key_columns_index_is_listed_in_key_order_after_reopen() {
+    LazyLock::force(&REGISTRATION);
+    let directory = tempdir().unwrap();
+    let batch = record_batch!(
+        ("value", Int64, [1, 2, 3, 4]),
+        ("other", Int64, [10, 20, 30, 40])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        directory.path().to_str().unwrap(),
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["other", "value"],
+            IndexType::Scalar,
+            Some("key_columns_index".to_string()),
+            &ScalarIndexParams::new("keycolumns".to_string()),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(dataset.uri()).await.unwrap();
+    let indices = reopened.load_indices().await.unwrap();
+    assert_eq!(indices.len(), 1);
+    let metadata = &indices[0];
+    let field_id = |name: &str| reopened.schema().field(name).unwrap().id;
+    assert_eq!(metadata.fields, [field_id("other"), field_id("value")]);
+    assert_eq!(
+        metadata.index_details.as_ref().unwrap().type_url,
+        KeyColumnsIndexDetails::type_url()
+    );
+    assert_eq!(metadata.fragment_bitmap.as_ref().unwrap().len(), 2);
+    reopened
+        .open_scalar_index("other", &metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
 }
