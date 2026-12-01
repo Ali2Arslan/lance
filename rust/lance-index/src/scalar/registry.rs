@@ -31,6 +31,7 @@ pub const VALUE_COLUMN_NAME: &str = "value";
 
 /// The columns of the training data a [`TrainingRequest`] asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TrainingInputLayout {
     /// The one key column, renamed to [`VALUE_COLUMN_NAME`] and sorted when
     /// the criteria ask for [`TrainingOrdering::Values`].
@@ -105,8 +106,10 @@ pub trait BasicTrainer: Send + Sync {
     /// or refuses those key columns with an error.
     ///
     /// `fields[i]` describes the `i`-th key column of the training data as the
-    /// dataset schema declares it. A request for several key columns must
-    /// report an [`input_layout`](TrainingRequest::input_layout) of
+    /// dataset schema declares it. When there are several key columns, a key
+    /// below a nullable struct is declared nullable, because a null struct
+    /// reads as a null key. A request for several key columns must report an
+    /// [`input_layout`](TrainingRequest::input_layout) of
     /// [`TrainingInputLayout::KeyColumns`].
     ///
     /// The default forwards a single field to

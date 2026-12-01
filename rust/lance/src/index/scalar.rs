@@ -118,6 +118,9 @@ impl<'a> TrainingColumns<'a> {
                 )))
             }
             (TrainingInputLayout::KeyColumns, _) => Ok(Self::KeyColumns(columns)),
+            (layout, _) => Err(Error::not_supported(format!(
+                "{index_type} index: Lance cannot serve training input layout {layout:?}"
+            ))),
         }
     }
 
@@ -819,11 +822,14 @@ impl KeyColumnsTraining {
         let fields = columns
             .iter()
             .map(|column| {
-                dataset
-                    .schema()
-                    .field(column)
-                    .map(arrow_schema::Field::from)
-                    .ok_or_else(|| Error::invalid_input(format!("No column with name {column}")))
+                let path = dataset.schema().resolve(column).unwrap_or_default();
+                let [.., key] = path.as_slice() else {
+                    return Err(Error::invalid_input(format!(
+                        "No column with name {column}"
+                    )));
+                };
+                let is_nullable = path.iter().any(|field| field.nullable);
+                Ok(arrow_schema::Field::from(*key).with_nullable(is_nullable))
             })
             .collect::<Result<Vec<_>>>()?;
         let (plugin, trainer) = scalar_trainer(params)?;
@@ -3508,6 +3514,10 @@ mod tests {
         /// The names of the training data's columns, in order.
         #[prost(string, repeated, tag = "1")]
         columns: Vec<String>,
+        /// Whether the training request declared each key column nullable, in
+        /// key order.
+        #[prost(bool, repeated, tag = "2")]
+        nullable: Vec<bool>,
     }
 
     impl Name for KeyColumnsTestIndexDetails {
@@ -3515,7 +3525,7 @@ mod tests {
         const PACKAGE: &'static str = "lance.test";
     }
 
-    struct KeyColumnsTestRequest(TrainingCriteria, TrainingInputLayout);
+    struct KeyColumnsTestRequest(TrainingCriteria, TrainingInputLayout, Vec<bool>);
 
     impl TrainingRequest for KeyColumnsTestRequest {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -3533,8 +3543,10 @@ mod tests {
 
     /// Stores the training data it receives in [`KEY_COLUMNS_TRAINING_FILE`]
     /// so a test reads back exactly what Lance sent it. Its index is never
-    /// opened. The params `{"value_layout": true}` and `{"sort_by_value": true}`
-    /// make it ask for training data Lance cannot serve for key columns.
+    /// opened. It asks for row addresses, or for row ids with the params
+    /// `{"row_ids": true}`. The params `{"value_layout": true}` and
+    /// `{"sort_by_value": true}` make it ask for training data Lance cannot
+    /// serve for key columns.
     #[derive(Debug, Default)]
     pub(super) struct KeyColumnsTestPlugin;
 
@@ -3568,9 +3580,16 @@ mod tests {
             } else {
                 TrainingInputLayout::KeyColumns
             };
+            let criteria = TrainingCriteria::new(ordering);
+            let criteria = if is_set("row_ids") {
+                criteria.with_row_id()
+            } else {
+                criteria.with_row_addr()
+            };
             Ok(Box::new(KeyColumnsTestRequest(
-                TrainingCriteria::new(ordering).with_row_addr(),
+                criteria,
                 layout,
+                fields.iter().map(|field| field.is_nullable()).collect(),
             )))
         }
 
@@ -3578,10 +3597,16 @@ mod tests {
             &self,
             mut data: SendableRecordBatchStream,
             index_store: &dyn IndexStore,
-            _request: Box<dyn TrainingRequest>,
+            request: Box<dyn TrainingRequest>,
             _fragment_ids: Option<Vec<u32>>,
             _progress: Arc<dyn IndexBuildProgress>,
         ) -> Result<CreatedIndex> {
+            let nullable = request
+                .as_any()
+                .downcast_ref::<KeyColumnsTestRequest>()
+                .expect("the request this plugin made")
+                .2
+                .clone();
             let schema = data.schema();
             let columns = schema
                 .fields()
@@ -3614,7 +3639,10 @@ mod tests {
                 writer.write_record_batch(batch).await?;
             }
             Ok(CreatedIndex {
-                index_details: prost_types::Any::from_msg(&KeyColumnsTestIndexDetails { columns })?,
+                index_details: prost_types::Any::from_msg(&KeyColumnsTestIndexDetails {
+                    columns,
+                    nullable,
+                })?,
                 index_version: 0,
                 files: vec![writer.finish().await?],
             })
@@ -3661,28 +3689,45 @@ mod tests {
         }
     }
 
+    /// The value of `column` in row `row` of [`key_columns_dataset`]. `a` and
+    /// `s.a` are not in row order, so a scan sorted by either one reorders the
+    /// rows. The struct `s` is null in every row ending in 5, and its children
+    /// are not nullable.
+    fn key_column_value(column: &str, row: i32) -> Option<i32> {
+        let is_s_null = row % 10 == 5;
+        match column {
+            "a" => Some(row * 7 % 30),
+            "b" => Some(100 + row),
+            "s.a" => (!is_s_null).then_some(1000 + row * 7 % 30),
+            "s.b" => (!is_s_null).then_some(2000 + row),
+            _ => unreachable!("{column} is not a column of the key-columns dataset"),
+        }
+    }
+
     async fn key_columns_dataset() -> Dataset {
-        let s = arrow_array::StructArray::from(vec![
-            (
-                Arc::new(arrow_schema::Field::new("a", DataType::Int32, false)),
-                Arc::new(arrow_array::Int32Array::from_iter_values(1000..1030))
-                    as arrow_array::ArrayRef,
-            ),
-            (
-                Arc::new(arrow_schema::Field::new("b", DataType::Int32, false)),
-                Arc::new(arrow_array::Int32Array::from_iter_values(2000..2030)),
-            ),
-        ]);
+        let values = |column: &str| -> arrow_array::ArrayRef {
+            Arc::new(arrow_array::Int32Array::from_iter_values(
+                (0..30).map(|row| key_column_value(column, row).unwrap_or_default()),
+            ))
+        };
+        let s = arrow_array::StructArray::try_new(
+            vec![
+                arrow_schema::Field::new("a", DataType::Int32, false),
+                arrow_schema::Field::new("b", DataType::Int32, false),
+            ]
+            .into(),
+            vec![values("s.a"), values("s.b")],
+            Some(arrow::buffer::NullBuffer::from(
+                (0..30)
+                    .map(|row| key_column_value("s.a", row).is_some())
+                    .collect::<Vec<_>>(),
+            )),
+        )
+        .unwrap();
         let batch = arrow_array::RecordBatch::try_from_iter(vec![
-            (
-                "a",
-                Arc::new(arrow_array::Int32Array::from_iter_values(0..30)) as arrow_array::ArrayRef,
-            ),
-            (
-                "b",
-                Arc::new(arrow_array::Int32Array::from_iter_values(100..130)),
-            ),
-            ("s", Arc::new(s)),
+            ("a", values("a")),
+            ("b", values("b")),
+            ("s", Arc::new(s) as arrow_array::ArrayRef),
         ])
         .unwrap();
         let schema = batch.schema();
@@ -3696,7 +3741,7 @@ mod tests {
         )
         .await
         .unwrap();
-        dataset.delete("a % 7 = 3").await.unwrap();
+        dataset.delete("b % 7 = 3").await.unwrap();
         assert_eq!(dataset.get_fragments().len(), 3);
         dataset
     }
@@ -3710,12 +3755,15 @@ mod tests {
             .clone()
     }
 
-    /// The column names of the training data the plugin received, and a
-    /// reader of its rows with the columns in that order.
+    /// What the plugin recorded about its training request and data, and a
+    /// reader of the rows it received with the columns in their order.
     async fn received_training_data(
         dataset: &Dataset,
         index: &IndexMetadata,
-    ) -> (Vec<String>, Arc<dyn lance_index::scalar::IndexReader>) {
+    ) -> (
+        KeyColumnsTestIndexDetails,
+        Arc<dyn lance_index::scalar::IndexReader>,
+    ) {
         let details = index
             .index_details
             .as_ref()
@@ -3728,23 +3776,32 @@ mod tests {
             .open_index_file(KEY_COLUMNS_TRAINING_FILE)
             .await
             .unwrap();
-        (details.columns, reader)
+        (details, reader)
     }
 
     #[rstest::rstest]
-    #[case::two_keys(&["a", "b"])]
-    #[case::caller_order(&["b", "a"])]
-    #[case::one_key(&["a"])]
-    #[case::nested_keys(&["s.a", "s.b"])]
+    #[case::two_keys(&["a", "b"], "{}", ROW_ADDR)]
+    #[case::caller_order(&["b", "a"], "{}", ROW_ADDR)]
+    #[case::one_key(&["a"], "{}", ROW_ADDR)]
+    #[case::nested_keys(&["s.a", "s.b"], "{}", ROW_ADDR)]
+    #[case::row_ids(&["a", "b"], r#"{"row_ids": true}"#, ROW_ID)]
     #[tokio::test]
-    async fn key_columns_training_receives_each_key_and_row_address(#[case] columns: &[&str]) {
+    async fn key_columns_training_receives_each_key_in_row_order(
+        #[case] columns: &[&str],
+        #[case] params: &str,
+        #[case] id_column: &str,
+    ) {
         let mut dataset = key_columns_dataset().await;
+        let params = ScalarIndexParams {
+            index_type: "keycolumnstest".to_string(),
+            params: Some(params.to_string()),
+        };
         dataset
             .create_index(
                 columns,
                 IndexType::Scalar,
                 Some("keys".to_string()),
-                &ScalarIndexParams::new("keycolumnstest".to_string()),
+                &params,
                 false,
             )
             .await
@@ -3756,29 +3813,34 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(index.fields, field_ids);
 
-        let (names, reader) = received_training_data(&dataset, &index).await;
+        let (details, reader) = received_training_data(&dataset, &index).await;
         let mut expected_names = columns.to_vec();
-        expected_names.push(ROW_ADDR);
-        assert_eq!(names, expected_names);
+        expected_names.push(id_column);
+        assert_eq!(details.columns, expected_names);
+        let is_below_nullable_struct = columns
+            .iter()
+            .map(|column| column.starts_with("s."))
+            .collect::<Vec<_>>();
+        assert_eq!(details.nullable, is_below_nullable_struct);
 
         let training = reader.read_range(0..reader.num_rows(), None).await.unwrap();
-        let live_rows = (0..30).filter(|row| row % 7 != 3).collect::<Vec<i32>>();
+        let live_rows = (0..30)
+            .filter(|row| (100 + row) % 7 != 3)
+            .collect::<Vec<i32>>();
         for (position, column) in columns.iter().enumerate() {
-            let offset = match *column {
-                "a" => 0,
-                "b" => 100,
-                "s.a" => 1000,
-                "s.b" => 2000,
-                _ => unreachable!("{column} is not a column of the dataset"),
-            };
-            let expected = live_rows.iter().map(|row| row + offset).collect::<Vec<_>>();
+            let expected = live_rows
+                .iter()
+                .map(|row| key_column_value(column, *row))
+                .collect::<Vec<_>>();
             let values = training
                 .column(position)
                 .as_primitive::<Int32Type>()
-                .values();
-            assert_eq!(values.to_vec(), expected, "{column}");
+                .iter()
+                .collect::<Vec<_>>();
+            assert_eq!(values, expected, "{column}");
         }
-        let expected_addresses = live_rows
+        // Without stable row ids, a row id is the row's address.
+        let expected_ids = live_rows
             .iter()
             .map(|row| {
                 u64::from(RowAddress::new_from_parts(
@@ -3787,11 +3849,11 @@ mod tests {
                 ))
             })
             .collect::<Vec<_>>();
-        let addresses = training
+        let ids = training
             .column(columns.len())
             .as_primitive::<UInt64Type>()
             .values();
-        assert_eq!(addresses.to_vec(), expected_addresses);
+        assert_eq!(ids.to_vec(), expected_ids);
     }
 
     #[rstest::rstest]
@@ -3844,8 +3906,8 @@ mod tests {
         let index = key_columns_index(&dataset).await;
         assert!(index.fragment_bitmap.as_ref().unwrap().is_empty());
 
-        let (names, reader) = received_training_data(&dataset, &index).await;
-        assert_eq!(names, ["b", "s.a", ROW_ADDR]);
+        let (details, reader) = received_training_data(&dataset, &index).await;
+        assert_eq!(details.columns, ["b", "s.a", ROW_ADDR]);
         assert_eq!(reader.num_rows(), 0);
     }
 }
