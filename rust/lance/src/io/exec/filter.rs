@@ -70,9 +70,12 @@ impl LanceFilterExec {
     // Neither `ExecutionPlan::with_fetch` nor `ExecutionPlan::fetch` exposes this fetch. With
     // the first, limit pushdown would fold the limit above any LanceFilterExec into it; with
     // the second, it would drop the global limit, though the fetch bounds each partition alone.
-    pub(crate) fn with_fetch_limit(&self, fetch: usize) -> Result<Self> {
+    // The filter merges its output into batches of `batch_size` rows, which defaults to 8192
+    // whatever the session's batch size.
+    pub(crate) fn with_fetch_limit(&self, fetch: usize, batch_size: usize) -> Result<Self> {
         let filter = FilterExecBuilder::from(self.filter.as_ref())
             .with_fetch(Some(fetch))
+            .with_batch_size(batch_size)
             .build()?;
         Ok(Self {
             expr: self.expr.clone(),

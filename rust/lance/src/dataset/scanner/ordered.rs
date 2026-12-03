@@ -10,6 +10,7 @@ use std::sync::Arc;
 use arrow_schema::SortOptions;
 use datafusion::catalog::Session;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::SessionConfig;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::registry::IndexOrderingCapability;
@@ -40,6 +41,7 @@ pub(super) struct ResidualRead {
     fetch: usize,
     limit: usize,
     budget: Option<usize>,
+    batch_size: usize,
 }
 
 impl ResidualRead {
@@ -50,7 +52,9 @@ impl ResidualRead {
         let filter = filter.downcast_ref::<LanceFilterExec>().ok_or_else(|| {
             Error::internal("the residual filter of an ordered index read is not a LanceFilterExec")
         })?;
-        Ok(Arc::new(filter.with_fetch_limit(self.fetch)?))
+        Ok(Arc::new(
+            filter.with_fetch_limit(self.fetch, self.batch_size)?,
+        ))
     }
 }
 
@@ -480,6 +484,11 @@ impl Scanner {
                     .filter_map(Fragment::num_rows);
                 residual_budget(live_rows, fetch)
             }),
+            // The plan runs with the scan's batch size or a default session's, and
+            // OrderedIndexScanExec slices its batches to the same size.
+            batch_size: self
+                .batch_size
+                .unwrap_or_else(|| SessionConfig::new().batch_size()),
         });
         let scan_fetch = match &residual_read {
             None => Some(fetch),
