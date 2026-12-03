@@ -2582,6 +2582,67 @@ mod tests {
     }
 
     #[rstest]
+    #[case::residual_filter("text = 'even'", OrderedIndexMode::Auto, Some(false))]
+    #[case::falls_back("ts % 50 = 7 OR ts > 250", OrderedIndexMode::Auto, Some(true))]
+    #[case::required_residual_filter("text = 'even'", OrderedIndexMode::Required, None)]
+    #[case::required_search_of_another_index("id < 100", OrderedIndexMode::Required, None)]
+    #[tokio::test]
+    async fn test_ordered_residual_honors_batch_size(
+        #[case] filter: &str,
+        #[case] mode: OrderedIndexMode,
+        #[case] falls_back: Option<bool>,
+        #[values(1, 4)] target_parallelism: usize,
+    ) {
+        let batch_size = 3;
+        let mut dataset = dataset(WriteParams::default()).await;
+        dataset
+            .create_index(&["id"], IndexType::BTree, None, &btree(), false)
+            .await
+            .unwrap();
+        let mut scanner = dataset.scan();
+        order_by_ts(&mut scanner)
+            .project(&["id", "ts"])
+            .unwrap()
+            .filter(filter)
+            .unwrap()
+            .batch_size(batch_size)
+            .target_parallelism(target_parallelism)
+            .ordered_index(mode);
+        let mut sorted = scanner.clone();
+        sorted.ordered_index(OrderedIndexMode::Off);
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("OrderedIndexScan") && plan.contains("residual="),
+            "{plan}"
+        );
+        if let Some(falls_back) = falls_back {
+            let analyzed = scanner.analyze_plan().await.unwrap();
+            assert!(
+                analyzed.contains(&format!("ordered_fallback={falls_back}")),
+                "{analyzed}"
+            );
+        }
+        let batches = scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let sizes = batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .collect::<Vec<_>>();
+        assert!(
+            sizes.iter().all(|&rows| rows <= batch_size),
+            "batch sizes {sizes:?} exceed batch_size {batch_size}\n{plan}"
+        );
+        let rows = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(rows.num_rows(), 10);
+        assert_eq!(rows, sorted.try_into_batch().await.unwrap());
+    }
+
+    #[rstest]
     #[case::ordered("ts % 2 = 0", "ordered_fallback=false")]
     #[case::falls_back("ts % 50 = 7 OR ts > 250", "ordered_fallback=true")]
     #[tokio::test]
