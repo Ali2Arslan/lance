@@ -731,9 +731,11 @@ mod tests {
     use arrow_select::concat::concat_batches;
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::prelude::{SessionConfig, SessionContext};
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, utils::address::RowAddress};
+    use lance_datafusion::exec::{LanceExecutionOptions, execute_plan_with_session_context};
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::optimize::OptimizeOptions;
@@ -2600,14 +2602,62 @@ mod tests {
         assert_eq!(rows, sorted.try_into_batch().await.unwrap());
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BatchSizeFrom {
+        Scanner,
+        Session,
+    }
+
+    // A take sizes its batches from the scanner's `batch_size` and not from the session's, so
+    // the session cases filter and project only the sort column, which needs no take.
     #[rstest]
-    #[case::residual_filter("text = 'even'", OrderedIndexMode::Auto, Some(false))]
-    #[case::falls_back("ts % 50 = 7 OR ts > 250", OrderedIndexMode::Auto, Some(true))]
-    #[case::required_residual_filter("text = 'even'", OrderedIndexMode::Required, None)]
-    #[case::required_search_of_another_index("id < 100", OrderedIndexMode::Required, None)]
+    #[case::residual_filter(
+        BatchSizeFrom::Scanner,
+        "text = 'even'",
+        &["id", "ts"],
+        OrderedIndexMode::Auto,
+        Some(false)
+    )]
+    #[case::falls_back(
+        BatchSizeFrom::Scanner,
+        "ts % 50 = 7 OR ts > 250",
+        &["id", "ts"],
+        OrderedIndexMode::Auto,
+        Some(true)
+    )]
+    #[case::required_residual_filter(
+        BatchSizeFrom::Scanner,
+        "text = 'even'",
+        &["id", "ts"],
+        OrderedIndexMode::Required,
+        None
+    )]
+    #[case::required_search_of_another_index(
+        BatchSizeFrom::Scanner,
+        "id < 100",
+        &["id", "ts"],
+        OrderedIndexMode::Required,
+        None
+    )]
+    #[case::session_residual_filter(
+        BatchSizeFrom::Session,
+        "ts % 2 = 0",
+        &["ts"],
+        OrderedIndexMode::Auto,
+        Some(false)
+    )]
+    #[case::session_required_residual_filter(
+        BatchSizeFrom::Session,
+        "ts % 2 = 0",
+        &["ts"],
+        OrderedIndexMode::Required,
+        None
+    )]
     #[tokio::test]
     async fn test_ordered_residual_honors_batch_size(
+        #[case] batch_size_from: BatchSizeFrom,
         #[case] filter: &str,
+        #[case] projection: &[&str],
         #[case] mode: OrderedIndexMode,
         #[case] falls_back: Option<bool>,
         #[values(1, 4)] target_parallelism: usize,
@@ -2620,13 +2670,15 @@ mod tests {
             .unwrap();
         let mut scanner = dataset.scan();
         order_by_ts(&mut scanner)
-            .project(&["id", "ts"])
+            .project(projection)
             .unwrap()
             .filter(filter)
             .unwrap()
-            .batch_size(batch_size)
             .target_parallelism(target_parallelism)
             .ordered_index(mode);
+        if batch_size_from == BatchSizeFrom::Scanner {
+            scanner.batch_size(batch_size);
+        }
         let mut sorted = scanner.clone();
         sorted.ordered_index(OrderedIndexMode::Off);
         let plan = scanner.explain_plan(false).await.unwrap();
@@ -2641,13 +2693,25 @@ mod tests {
                 "{analyzed}"
             );
         }
-        let batches = scanner
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
+        let batches = match batch_size_from {
+            BatchSizeFrom::Scanner => scanner
+                .try_into_stream()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            BatchSizeFrom::Session => {
+                let config = SessionConfig::new().with_batch_size(batch_size);
+                let session = SessionContext::new_with_config(config);
+                let plan = scanner.create_plan().await.unwrap();
+                execute_plan_with_session_context(plan, LanceExecutionOptions::default(), &session)
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            }
+        };
         let sizes = batches
             .iter()
             .map(RecordBatch::num_rows)
