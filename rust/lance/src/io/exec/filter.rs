@@ -11,7 +11,9 @@ use datafusion::physical_plan::replace_children_if_necessary;
 use datafusion::{catalog::Session, execution::TaskContext, logical_expr::Expr};
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
-    Statistics, filter::FilterExec, metrics::MetricsSet,
+    Statistics,
+    filter::{FilterExec, FilterExecBuilder},
+    metrics::MetricsSet,
 };
 use lance_core::{Result, error::DataFusionResult};
 use lance_datafusion::planner::Planner;
@@ -24,6 +26,9 @@ use lance_datafusion::planner::Planner;
 pub struct LanceFilterExec {
     expr: Expr,
     pub filter: Arc<FilterExec>,
+    // `filter` merges its output into batches of its own batch size, 8192 by default, whatever
+    // the session's. When set, `execute` gives it the running session's batch size instead.
+    takes_session_batch_size: bool,
 }
 
 impl DisplayAs for LanceFilterExec {
@@ -58,11 +63,28 @@ impl LanceFilterExec {
         Ok(Self {
             expr,
             filter: Arc::new(filter_exec),
+            takes_session_batch_size: false,
         })
     }
 
     pub fn expr(&self) -> &Expr {
         &self.expr
+    }
+
+    // Neither `ExecutionPlan::with_fetch` nor `ExecutionPlan::fetch` exposes this fetch. With
+    // the first, limit pushdown would fold the limit above any LanceFilterExec into it; with
+    // the second, it would drop the global limit, though the fetch bounds each partition alone.
+    // The filter also takes the running session's batch size, which the ordered index scan
+    // below it slices to.
+    pub(crate) fn with_fetch_limit(&self, fetch: usize) -> Result<Self> {
+        let filter = FilterExecBuilder::from(self.filter.as_ref())
+            .with_fetch(Some(fetch))
+            .build()?;
+        Ok(Self {
+            expr: self.expr.clone(),
+            filter: Arc::new(filter),
+            takes_session_batch_size: true,
+        })
     }
 }
 
@@ -103,6 +125,7 @@ impl ExecutionPlan for LanceFilterExec {
         Ok(Arc::new(Self {
             expr: self.expr.clone(),
             filter: Arc::new(new_filter),
+            takes_session_batch_size: self.takes_session_batch_size,
         }))
     }
 
@@ -111,6 +134,14 @@ impl ExecutionPlan for LanceFilterExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        if self.takes_session_batch_size {
+            // `with_batch_size` shares `filter`'s metrics set, which `metrics` reads.
+            let batch_size = context.session_config().batch_size();
+            return self
+                .filter
+                .with_batch_size(batch_size)?
+                .execute(partition, context);
+        }
         self.filter.execute(partition, context)
     }
 
