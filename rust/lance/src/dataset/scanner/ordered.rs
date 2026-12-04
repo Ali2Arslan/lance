@@ -2516,6 +2516,41 @@ mod tests {
         assert_eq!(ids(&sorted.try_into_batch().await.unwrap()), expected);
     }
 
+    #[tokio::test]
+    async fn test_ordered_residual_on_a_derived_column() {
+        let dataset = Rows::Segmented.dataset().await;
+        let configure = |scanner: &mut Scanner| {
+            order_by_ts(scanner)
+                .project_with_transform(&[("id", "id"), ("ts", "ts"), ("double_id", "id * 2")])
+                .unwrap()
+                .filter("double_id < 200")
+                .unwrap();
+        };
+        let (sorted_plan, sorted_rows) = scan(&dataset, &configure, OrderedIndexMode::Off).await;
+        assert!(!sorted_plan.contains("OrderedIndexScan"), "{sorted_plan}");
+        let expected = sorted_ids(
+            live_rows(&dataset).await,
+            |row: &Row| row.id * 2 < 200,
+            &ColumnOrdering::asc_nulls_last("ts".into()),
+            0,
+            10,
+        );
+        assert_eq!(expected.len(), 10);
+        assert_eq!(ids(&sorted_rows), expected);
+        for (mode, fetch) in [
+            (OrderedIndexMode::Auto, "fetch=40, "),
+            (OrderedIndexMode::Required, ""),
+        ] {
+            let (plan, rows) = scan(&dataset, &configure, mode).await;
+            let scan_line = format!(
+                "OrderedIndexScan: index=ts_idx, segments=3, order=[ts ASC NULLS LAST], \
+                 {fetch}residual=id * Int32(2) < Int32(200)"
+            );
+            assert!(plan.lines().any(|line| line.trim() == scan_line), "{plan}");
+            assert_eq!(rows, sorted_rows, "{plan}");
+        }
+    }
+
     #[rstest]
     #[case::filtered_limit(|scanner: &mut Scanner| {
         scanner.filter("text = 'even'").unwrap().limit(Some(10), None).unwrap();
