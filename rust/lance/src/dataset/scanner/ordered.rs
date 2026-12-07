@@ -720,6 +720,7 @@ mod tests {
     use std::collections::HashMap;
     use std::ops::Range;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use arrow_array::{
         Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, Int64Array, RecordBatch,
@@ -733,6 +734,8 @@ mod tests {
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use futures::TryStreamExt;
+    use lance_arrow::RecordBatchExt;
+    use lance_core::datatypes::BlobHandling;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, utils::address::RowAddress};
     use lance_datafusion::exec::{LanceExecutionOptions, execute_plan_with_session_context};
@@ -749,10 +752,13 @@ mod tests {
 
     use super::super::{ColumnOrdering, RowAddrMask, RowAddrTreeMap, Scanner};
     use super::OrderedIndexMode;
+    use crate::blob::{BlobArrayBuilder, blob_field};
+    use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::transaction::{Operation, Transaction};
     use crate::dataset::{NewColumnTransform, UpdateBuilder, WriteDestination, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::io::exec::LanceFilterExec;
+    use crate::session::Session;
     use crate::utils::test::covering::declare_covering;
     use crate::{Dataset, Error};
 
@@ -2876,6 +2882,125 @@ mod tests {
             reason_prefix: IGNORED_TS_INDEX,
         };
         assert_ordered_read(&dataset, configure, expect).await;
+    }
+
+    // Every read overdraws a limit of one byte, and the budget lets one scan at a time do
+    // that. A read that waited for memory held by another read of its own scan would hang.
+    #[rstest]
+    #[case::ordered("text = 'even'", OrderedIndexMode::Auto, "ordered_fallback=false")]
+    #[case::falls_back("id % 100 = 7", OrderedIndexMode::Auto, "ordered_fallback=true")]
+    #[case::required("id % 100 = 7", OrderedIndexMode::Required, "residual=")]
+    #[tokio::test]
+    async fn test_ordered_residual_reads_under_a_read_memory_limit(
+        #[case] filter: &str,
+        #[case] mode: OrderedIndexMode,
+        #[case] analyzed_plan_has: &str,
+    ) {
+        let tempdir = TempStrDir::default();
+        let unlimited = segmented_dataset(tempdir.as_str(), ONE_SEGMENT).await;
+        let configure = |scanner: &mut Scanner| {
+            order_by_ts(scanner)
+                .project(&["id", "ts", "v"])
+                .unwrap()
+                .filter(filter)
+                .unwrap();
+        };
+        let (_, expected) = scan(&unlimited, &configure, OrderedIndexMode::Off).await;
+        assert!(expected.num_rows() > 0);
+
+        let session = Arc::new(Session::default().with_read_memory_limit(1));
+        let limited = DatasetBuilder::from_uri(tempdir.as_str())
+            .with_session(session.clone())
+            .load()
+            .await
+            .unwrap();
+        let mut scanner = limited.scan();
+        configure(&mut scanner);
+        scanner.ordered_index(mode);
+        let read = async {
+            let analyzed = scanner.analyze_plan().await.unwrap();
+            (analyzed, scanner.try_into_batch().await.unwrap())
+        };
+        let (analyzed, rows) = tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .unwrap();
+        assert!(
+            analyzed.contains("OrderedIndexScan") && analyzed.contains(analyzed_plan_has),
+            "{analyzed}"
+        );
+        assert_eq!(rows, expected);
+        let budget = session.read_budget().unwrap();
+        assert!(budget.stats().peak_reserved_bytes > 0, "{analyzed}");
+        assert_eq!((budget.reserved_bytes(), budget.waiting_readers()), (0, 0));
+    }
+
+    // The residual filter reads a blob's descriptor, and the scan returns the blob's bytes.
+    #[rstest]
+    #[case::ordered("b.kind = 0", 10, "ordered_fallback=false")]
+    #[case::falls_back("b.kind IS NULL AND id % 100 = 7", 1, "ordered_fallback=true")]
+    #[tokio::test]
+    async fn test_ordered_residual_on_a_blob_descriptor(
+        #[case] filter: &str,
+        #[case] matches: usize,
+        #[case] fallback: &str,
+    ) {
+        let mut blobs = BlobArrayBuilder::new(ROWS as usize);
+        for id in 0..ROWS {
+            if id % 7 == 0 {
+                blobs.push_null().unwrap();
+            } else {
+                blobs.push_bytes([id as u8]).unwrap();
+            }
+        }
+        let batch = rows(0..ROWS)
+            .try_with_column(blob_field("b", true), blobs.finish().unwrap())
+            .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: FRAGMENT_ROWS,
+                data_storage_version: Some(LanceFileVersion::Stable),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["ts"],
+                IndexType::BTree,
+                Some(INDEX.into()),
+                &btree(),
+                false,
+            )
+            .await
+            .unwrap();
+        let configure = |scanner: &mut Scanner| {
+            order_by_ts(scanner)
+                .project(&["id", "b"])
+                .unwrap()
+                .blob_handling(BlobHandling::AllBinary)
+                .filter(filter)
+                .unwrap();
+        };
+        let (sorted_plan, sorted_rows) = scan(&dataset, &configure, OrderedIndexMode::Off).await;
+        assert!(!sorted_plan.contains("OrderedIndexScan"), "{sorted_plan}");
+        assert_eq!(sorted_rows.num_rows(), matches);
+        assert_eq!(sorted_rows["b"].data_type(), &DataType::LargeBinary);
+        for mode in [OrderedIndexMode::Auto, OrderedIndexMode::Required] {
+            let (plan, rows) = scan(&dataset, &configure, mode).await;
+            assert!(
+                plan.contains("OrderedIndexScan: index=ts_idx")
+                    && plan.contains("residual=get_field(b, "),
+                "{plan}"
+            );
+            assert_eq!(rows, sorted_rows, "{plan}");
+        }
+        let mut scanner = dataset.scan();
+        configure(&mut scanner);
+        let analyzed = scanner.analyze_plan().await.unwrap();
+        assert!(analyzed.contains(fallback), "{analyzed}");
     }
 
     async fn scored_dataset(stable_row_ids: bool, appended: bool) -> Dataset {
