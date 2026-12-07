@@ -1404,9 +1404,10 @@ fn prune_rebound_fields_from_indices(
         return Ok(());
     };
     for index in indices.iter_mut() {
+        let dependency_fields = index.dependency_fields();
         let affected_field = fields.iter().copied().find(|field| {
-            field_affects_index(*field, &index.fields, base_schema)
-                || field_affects_index(*field, &index.fields, working_schema)
+            field_affects_index(*field, &dependency_fields, base_schema)
+                || field_affects_index(*field, &dependency_fields, working_schema)
         });
         let Some(bitmap) = index.fragment_bitmap.as_mut() else {
             if !is_system_index(index)
