@@ -198,12 +198,15 @@ impl TryFrom<pb_actions::TombstoneFieldData> for TombstoneFieldData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::DataFile;
+    use crate::format::{DataFile, IndexMetadata};
+    use crate::transaction::action::test_support::frag_reuse::{history, recorded};
     use crate::transaction::action::test_support::{
         added_field, apply, apply_with_indices, backed_manifest, one_column_file,
     };
     use crate::transaction::action::{Action, AddDataFile, AddField};
     use crate::transaction::test_support::{overlay_with_field, sample_index_metadata};
+    use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+    use lance_core::datatypes::Schema;
     use lance_file::version::ConcreteFileVersion;
     use rstest::rstest;
     use std::sync::Arc;
@@ -299,17 +302,70 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_tombstone_field_data_prunes_the_fragment_from_covering_indices() {
+    /// A segment depends on every field it is keyed on or carries, so dropping
+    /// the data of any of them in fragment 0 leaves what the segment recorded
+    /// for that fragment stale. The table is `key`, a struct `s` holding `x`,
+    /// and `carried`: field ids 0, 1, 2 and 3.
+    ///
+    /// A tagged fragment reuse history adds a second withdrawal, along the
+    /// lineage, so each case runs with and without one.
+    #[rstest]
+    #[case::keyed(&[0], &[3], 0, false)]
+    #[case::carried_in_the_suffix_layout(&[0, 3], &[3], 3, false)]
+    #[case::carried_only(&[0], &[3], 3, false)]
+    #[case::child_of_a_carried_struct(&[0], &[1], 2, false)]
+    #[case::unrelated(&[0], &[3], 2, true)]
+    fn test_tombstone_field_data_prunes_the_fragment_from_covering_indices(
+        #[case] fields: &[i32],
+        #[case] covering_fields: &[i32],
+        #[case] tombstoned: i32,
+        #[case] is_kept: bool,
+        #[values(false, true)] has_tagged_history: bool,
+    ) {
+        let mut manifest = backed_manifest();
+        manifest.schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("key", DataType::Int32, true),
+            ArrowField::new(
+                "s",
+                DataType::Struct(Fields::from(vec![ArrowField::new(
+                    "x",
+                    DataType::Int32,
+                    true,
+                )])),
+                true,
+            ),
+            ArrowField::new("carried", DataType::Int32, true),
+        ]))
+        .unwrap();
+        let mut fragment = manifest.fragments[0].clone();
+        fragment.files[0].fields = vec![0, 1, 2, 3].into();
+        fragment.files[0].column_indices = vec![0, -1, 1, 2].into();
+        manifest.fragments = Arc::new(vec![fragment]);
+        let mut indices = vec![IndexMetadata {
+            fields: fields.to_vec(),
+            covering_fields: covering_fields.to_vec(),
+            ..sample_index_metadata("idx")
+        }];
+        if has_tagged_history {
+            indices.push(history(1, Vec::new(), vec![recorded(&[7], &[0])]));
+        }
+
         let (_, indices) = apply_with_indices(
-            &backed_manifest(),
-            vec![tombstone_field_zero(true)],
-            vec![sample_index_metadata("idx")],
+            &manifest,
+            vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+                Ref::Committed(0),
+                vec![FieldRef::Committed(tombstoned)],
+            ))],
+            indices,
         )
         .unwrap();
 
-        // The index covers field 0, whose data in fragment 0 is now gone.
-        assert!(indices[0].fragment_bitmap.as_ref().unwrap().is_empty());
+        // Unless the index is unrelated to the field, it covers data in
+        // fragment 0 that is now gone.
+        assert_eq!(
+            indices[0].fragment_bitmap.as_ref().unwrap().contains(0),
+            is_kept
+        );
     }
 
     #[rstest]

@@ -678,17 +678,29 @@ mod tests {
     /// index recorded those nulls. Filling it in changes the values unless the
     /// writer says otherwise, and new values supersede an overlay shadowing
     /// the field, as they do for a `DataReplacement`.
+    ///
+    /// The index recorded the nulls whether field 0 is its key or a column it
+    /// only carries beside a key on field 1.
     #[rstest]
     #[case::new_values(true, false)]
     #[case::unchanged_values(false, true)]
     fn test_add_data_file_supersedes_overlays_and_index_coverage_only_on_a_data_change(
         #[case] data_change: bool,
         #[case] kept: bool,
+        #[values(false, true)] is_carried_only: bool,
     ) {
         let mut manifest = unbacked_manifest();
+        let mut key = added_field("key");
+        key.id = 1;
+        manifest.schema.fields.push(key);
         let mut fragment = manifest.fragments[0].clone();
         fragment.overlays = vec![overlay_with_field(0, manifest.version)];
         manifest.fragments = Arc::new(vec![fragment]);
+        let mut index = sample_index_metadata("idx");
+        if is_carried_only {
+            index.fields = vec![1];
+            index.covering_fields = vec![0];
+        }
 
         let (next, indices) = apply_with_indices(
             &manifest,
@@ -702,7 +714,7 @@ mod tests {
                 )
                 .unwrap(),
             )],
-            vec![sample_index_metadata("idx")],
+            vec![index],
         )
         .unwrap();
 
