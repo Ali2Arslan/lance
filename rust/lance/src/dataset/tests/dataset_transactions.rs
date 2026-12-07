@@ -5409,6 +5409,66 @@ mod composite {
         );
     }
 
+    /// The rewrite of `test_a_rewrite_prunes_an_index_segment_committed_before_it`
+    /// under an index that only carries field 0. The index declares its carried
+    /// columns independently of its key, so the manifest lists field 0 in
+    /// `covering_fields` alone.
+    #[tokio::test]
+    async fn test_a_rewrite_prunes_an_index_segment_that_only_carries_the_field() {
+        let dataset = test_dataset(false).await;
+        let file = existing_data_file(&dataset, 0);
+        // A second column for the index to be keyed on.
+        let dataset = commit(
+            dataset,
+            vec![Action::AddField(AddField::new(0, int32_field("b")))],
+        )
+        .await;
+        let read_version = dataset.manifest.version;
+        let carrying = IndexMetadata {
+            uuid: Uuid::new_v4(),
+            name: "by_b".to_string(),
+            fields: vec![1],
+            covering_fields: vec![0],
+            dataset_version: read_version,
+            fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+        };
+        let dataset = CommitBuilder::new(Arc::new(dataset))
+            .execute(Transaction::new(
+                read_version,
+                Operation::CreateIndex {
+                    new_indices: vec![carrying],
+                    removed_indices: vec![],
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+
+        let stored = load_all_indices(&dataset).await.unwrap();
+        let by_b = stored.iter().find(|index| index.name == "by_b").unwrap();
+        assert_eq!(
+            (by_b.fields.as_slice(), by_b.covering_fields.as_slice()),
+            (&[1][..], &[0][..]),
+            "precondition: the manifest stores the key and the carried field apart"
+        );
+        assert_eq!(index_coverage(&dataset, "by_b").await, vec![0, 1]);
+
+        let dataset = commit(dataset, rewrite_field_zero(file)).await;
+
+        assert_eq!(
+            index_coverage(&dataset, "by_b").await,
+            vec![1],
+            "the rewrite should have dropped fragment 0 from the coverage"
+        );
+    }
+
     #[tokio::test]
     async fn test_a_commit_extends_an_index_segments_coverage() {
         let dataset = test_dataset(false).await;

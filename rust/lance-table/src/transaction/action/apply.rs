@@ -1404,9 +1404,10 @@ fn prune_rebound_fields_from_indices(
         return Ok(());
     };
     for index in indices.iter_mut() {
+        let dependency_fields = index.dependency_fields();
         let affected_field = fields.iter().copied().find(|field| {
-            field_affects_index(*field, &index.fields, base_schema)
-                || field_affects_index(*field, &index.fields, working_schema)
+            field_affects_index(*field, &dependency_fields, base_schema)
+                || field_affects_index(*field, &dependency_fields, working_schema)
         });
         let Some(bitmap) = index.fragment_bitmap.as_mut() else {
             if !is_system_index(index)
@@ -1925,20 +1926,27 @@ mod tests {
     /// rewritten. Keeping it would serve stale results, and dropping it
     /// silently would lose an index the user built, so the rewrite is refused.
     #[rstest]
-    #[case::indexed_field(0, true)]
-    #[case::other_field(1, false)]
+    #[case::indexed_field(vec![0], vec![], true)]
+    #[case::carried_field(vec![1], vec![0], true)]
+    #[case::other_field(vec![1], vec![], false)]
     fn test_rewriting_under_an_index_of_unknown_coverage_is_refused(
-        #[case] indexed: i32,
+        #[case] fields: Vec<i32>,
+        #[case] covering_fields: Vec<i32>,
         #[case] rejected: bool,
     ) {
         let index = IndexMetadata {
-            fields: vec![indexed],
+            fields,
+            covering_fields,
             fragment_bitmap: None,
             ..sample_index_metadata("idx")
         };
+        let mut manifest = backed_manifest();
+        let mut other = added_field("other");
+        other.id = 1;
+        manifest.schema.fields.push(other);
 
         let result = apply_with_indices(
-            &backed_manifest(),
+            &manifest,
             vec![
                 Action::TombstoneFieldData(TombstoneFieldData::new(
                     Ref::Committed(0),
