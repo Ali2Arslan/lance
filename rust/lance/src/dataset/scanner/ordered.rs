@@ -10,6 +10,7 @@ use std::sync::Arc;
 use arrow_schema::SortOptions;
 use datafusion::catalog::Session;
 use datafusion::physical_plan::ExecutionPlan;
+use lance_core::ROW_OFFSET;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::registry::IndexOrderingCapability;
@@ -21,9 +22,9 @@ use crate::Error;
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::{IndexDetails, fetch_index_details};
 use crate::index::scalar_logical::load_named_scalar_segments;
-use crate::io::exec::LanceFilterExec;
 use crate::io::exec::ordered_fallback::OrderedFallbackExec;
 use crate::io::exec::ordered_index_scan::OrderedIndexScanExec;
+use crate::io::exec::{LanceFilterExec, Planner};
 
 // On 10,000,000 rows with `LIMIT 100`, 1024 was the fastest of 256, 512, 1024, and 2048 that
 // kept the read's p50 at most 0.3 times the sort's with a residual that keeps 50% of rows and
@@ -397,26 +398,35 @@ impl Scanner {
         };
         let fetch = self.ordered_fetch(column)?;
         let expr_filter = &filter_plan.expr_filter_plan;
-        let unsupported: Option<Cow<'static, str>> =
-            if let Some(expr) = filter_plan.post_materialization_expr() {
-                Some(
-                    format!(
-                        "the filter `{expr}` reads _rowoffset, which the read cannot evaluate \
-                         before the limit"
-                    )
-                    .into(),
+        // The scan defers every conjunct that reads `_rowoffset` except one that is a take on
+        // its own. Two such takes stay in the filter, and their conjunction is not a take.
+        let row_offset_filter = filter_plan.post_materialization_expr().or_else(|| {
+            expr_filter.full_expr.as_ref().filter(|expr| {
+                Planner::column_names_in_expr(expr)
+                    .iter()
+                    .any(|name| name == ROW_OFFSET)
+                    && TakeOperation::try_from_expr(expr).is_none()
+            })
+        });
+        let unsupported: Option<Cow<'static, str>> = if let Some(expr) = row_offset_filter {
+            Some(
+                format!(
+                    "the filter `{expr}` reads _rowoffset, which the read cannot evaluate \
+                     before the limit"
                 )
-            } else if self.filter_references_version_columns(expr_filter) {
-                Some("the filter reads a row version column, which the read cannot take".into())
-            } else {
-                expr_filter
-                    .full_expr
-                    .as_ref()
-                    .filter(|expr| TakeOperation::try_from_expr(expr).is_some())
-                    .map(|expr| {
-                        format!("the filter `{expr}` selects rows by id, which a take reads").into()
-                    })
-            };
+                .into(),
+            )
+        } else if self.filter_references_version_columns(expr_filter) {
+            Some("the filter reads a row version column, which the read cannot take".into())
+        } else {
+            expr_filter
+                .full_expr
+                .as_ref()
+                .filter(|expr| TakeOperation::try_from_expr(expr).is_some())
+                .map(|expr| {
+                    format!("the filter `{expr}` selects rows by id, which a take reads").into()
+                })
+        };
         if let Some(reason) = unsupported {
             return Err(OrderedIndexDecline::UnsupportedScan {
                 column: column.clone(),
@@ -1232,6 +1242,57 @@ mod tests {
             reason_prefix: reason,
         };
         assert_ordered_read(&dataset, configure, expect).await;
+    }
+
+    #[rstest]
+    #[case::two_takes(
+        "_rowoffset = 1 AND _rowoffset = 2",
+        "_rowoffset = UInt64(1) AND _rowoffset = UInt64(2)"
+    )]
+    #[case::two_takes_with_a_residual(
+        "_rowoffset = 1 AND _rowoffset = 2 AND v > 5",
+        "_rowoffset = UInt64(1) AND _rowoffset = UInt64(2) AND v > Int64(5)"
+    )]
+    #[tokio::test]
+    async fn test_ordered_decline_row_offset_filter_that_the_sort_rejects(
+        #[case] filter: &str,
+        #[case] displayed_filter: &str,
+        #[values(false, true)] covered: bool,
+    ) {
+        let mut dataset = dataset(WriteParams::default()).await;
+        if covered {
+            cover_v(&mut dataset).await;
+        }
+        let scanner = |mode| {
+            let mut scanner = dataset.scan();
+            order_by_ts(&mut scanner).filter(filter).unwrap();
+            scanner.ordered_index(mode);
+            scanner
+        };
+        // Each conjunct is a take by `_rowoffset`, so the scan defers none of them, and
+        // together they are not a take. The sort cannot plan that filter either, so `auto`
+        // fails as `off` does.
+        let mut sort_errors = Vec::new();
+        for mode in [OrderedIndexMode::Off, OrderedIndexMode::Auto] {
+            let scanner = scanner(mode);
+            let plan_error = scanner.explain_plan(true).await.unwrap_err();
+            let scan_error = scanner.try_into_batch().await.unwrap_err();
+            sort_errors.push((plan_error.to_string(), scan_error.to_string()));
+        }
+        assert_eq!(sort_errors[1], sort_errors[0]);
+        let declined = format!(
+            "OrderedIndexScan declined: column 'ts' cannot be read in key order from an index \
+             because the filter `{displayed_filter}` reads _rowoffset, which the read cannot \
+             evaluate before the limit"
+        );
+        let scanner = scanner(OrderedIndexMode::Required);
+        let error = scanner.explain_plan(true).await.unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidInput { .. }) && error.to_string().contains(&declined),
+            "{error}"
+        );
+        let scan_error = scanner.try_into_batch().await.unwrap_err();
+        assert_eq!(scan_error.to_string(), error.to_string());
     }
 
     #[rstest]
