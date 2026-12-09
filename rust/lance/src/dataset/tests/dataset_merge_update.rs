@@ -903,7 +903,10 @@ async fn test_insert_balanced_subschemas() {
         field_a.clone(),
         field_b
             .clone()
-            .with_metadata([(BLOB_META_KEY.to_string(), "true".to_string())].into()),
+            .with_metadata(std::collections::HashMap::from([(
+                BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
     ]));
     let empty_reader = RecordBatchIterator::new(vec![], schema.clone());
     let options = WriteParams {
@@ -1999,7 +2002,8 @@ async fn test_merge_insert_reordered_schema_invalidates_label_list_index(
         vec![
             Arc::new(UInt64Array::from(vec![1, 2])) as ArrayRef,
             make_labels(&["a", "b"]),
-            Arc::new(StringArray::from(vec!["u", "v"])) as ArrayRef,
+            // Wide omitted values keep patching cheaper than moving the matched row.
+            Arc::new(StringArray::from(vec!["u".repeat(4096), "v".to_string()])) as ArrayRef,
         ],
     )
     .unwrap();

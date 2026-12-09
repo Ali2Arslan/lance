@@ -10,13 +10,14 @@ use arrow::array::{AsArray, ListBuilder, UInt32Builder};
 use arrow::datatypes::{Float32Type, UInt64Type};
 use arrow_array::{Array, Float32Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, SchemaRef};
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, Result};
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
     FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DOC_INDEX_COL, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL, prepare_bm25_query,
+    DOC_INDEX_COL, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL,
+    prepare_bm25_query_with_operator,
 };
 
 use super::selection::FtsIndexMetrics;
@@ -38,7 +39,15 @@ impl PreparedMatch {
         base_scorer: Option<Arc<MemBM25Scorer>>,
     ) -> Result<Self> {
         let query = Arc::new(
-            prepare_bm25_query(indices, tokens, &params, Some(metrics), base_scorer).await?,
+            prepare_bm25_query_with_operator(
+                indices,
+                tokens,
+                &params,
+                operator,
+                Some(metrics),
+                base_scorer,
+            )
+            .await?,
         );
         Ok(Self {
             query,
@@ -48,10 +57,34 @@ impl PreparedMatch {
     }
 }
 
+/// The `(identity, score)` batch an FTS node emits, in
+/// [`FTS_SCHEMA`](lance_index::scalar::inverted::FTS_SCHEMA)'s `_rowaddr`
+/// domain.
+///
+/// `rerank` is [`fts_completes_cutoff_ties`](super::segments::fts_completes_cutoff_ties)'
+/// answer for the query: when it is set the search ran wide enough to hold a
+/// tie group at the cutoff whole, and the survivors are put into the plan's own
+/// `(score DESC, _rowaddr ASC)` order before `limit` is applied. Otherwise the
+/// documents are emitted in the order selection ranked them.
 pub(super) fn scored_documents_batch(
     schema: SchemaRef,
-    documents: Vec<ScoredDoc>,
+    mut documents: Vec<ScoredDoc>,
+    rerank: bool,
+    limit: Option<usize>,
 ) -> Result<RecordBatch> {
+    if rerank {
+        documents.sort_by(|left, right| {
+            right
+                .score
+                .0
+                .partial_cmp(&left.score.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.row_id.cmp(&right.row_id))
+        });
+        if let Some(limit) = limit {
+            documents.truncate(limit);
+        }
+    }
     let row_ids = UInt64Array::from_iter_values(documents.iter().map(|document| document.row_id));
     let scores = Float32Array::from_iter_values(documents.iter().map(|document| document.score.0));
     let mut columns = vec![Arc::new(row_ids) as Arc<dyn Array>];
@@ -78,7 +111,7 @@ pub(super) struct DocumentKey {
 }
 
 pub(super) fn batch_document_keys(batch: &RecordBatch) -> Result<Vec<DocumentKey>> {
-    let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+    let row_ids = batch[ROW_ADDR].as_primitive::<UInt64Type>();
     let doc_indices = batch
         .column_by_name(DOC_INDEX_COL)
         .map(|column| column.as_list::<i32>());
@@ -148,6 +181,9 @@ pub(super) fn batch_scored_document_keys_sum_scores(
         .collect()
 }
 
+/// `values` are already in the caller's chosen order and already cut to its
+/// limit (the boolean and multi-match fusers sort and truncate themselves), so
+/// this neither re-ranks nor truncates.
 pub(super) fn document_key_scores_batch(
     schema: SchemaRef,
     values: impl IntoIterator<Item = (DocumentKey, f32)>,
@@ -158,6 +194,8 @@ pub(super) fn document_key_scores_batch(
             .into_iter()
             .map(|(key, score)| ScoredDoc::with_doc_index(key.row_id, key.doc_index, score))
             .collect(),
+        /*rerank=*/ false,
+        /*limit=*/ None,
     )
 }
 

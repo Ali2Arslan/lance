@@ -3,7 +3,13 @@
 
 use super::{InvertedIndexParams, index::*};
 
+mod memory;
+#[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
+use memory_tests::FINALIZE_TASK_OBSERVER;
 mod pipeline;
+mod staged_coverage;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::json::JsonTextStream;
@@ -11,9 +17,9 @@ use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 #[cfg(test)]
 use crate::scalar::lance_format::LanceIndexStore;
-use crate::scalar::{IndexFile, IndexStore, OldIndexDataFilter};
+use crate::scalar::{CreatedIndex, IndexFile, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
-use crate::{progress::IndexBuildProgress, progress::noop_progress};
+use crate::{pbold, progress::IndexBuildProgress, progress::noop_progress};
 use arrow::array::AsArray;
 use arrow::datatypes;
 use arrow_array::{Array, BinaryArray, RecordBatch};
@@ -28,14 +34,21 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::error::LanceOptionExt;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+#[cfg(test)]
+use lance_core::utils::tokio::limit_compute_concurrency;
 use lance_core::utils::tokio::{
-    IO_CORE_RESERVATION, capture_compute_concurrency, get_global_num_compute_intensive_cpus,
-    get_num_compute_intensive_cpus, limit_compute_concurrency, spawn_cpu,
+    capture_compute_concurrency, get_global_num_compute_intensive_cpus,
+    get_num_compute_intensive_cpus, spawn_cpu,
 };
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_io::object_store::ObjectStore;
 use lance_select::RowSetOps;
+pub(super) use memory::constrained_posting_read_chunk_target_bytes;
+use memory::{
+    PartitionWriteOptions, bounded_write_store, resolve_build_memory_policy,
+    resolve_finalize_budget_bytes, resolve_num_workers_with_cgroup,
+};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
@@ -71,13 +84,13 @@ pub static LANCE_FTS_PARTITION_SIZE: LazyLock<u64> = LazyLock::new(|| {
 });
 static LANCE_FTS_WRITE_QUEUE_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_WRITE_QUEUE_SIZE")
-        .unwrap_or_else(|_| "1".to_string())
+        .unwrap_or_else(|_| "4".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_WRITE_QUEUE_SIZE")
 });
 static LANCE_FTS_POSTING_BATCH_ROWS: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_POSTING_BATCH_ROWS")
-        .unwrap_or_else(|_| "256".to_string())
+        .unwrap_or_else(|_| "4096".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_POSTING_BATCH_ROWS")
 });
@@ -87,8 +100,7 @@ const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 const POSTING_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn default_num_workers() -> usize {
-    let total_cpus = get_global_num_compute_intensive_cpus() + *IO_CORE_RESERVATION;
-    std::cmp::max(1, total_cpus / 2)
+    std::cmp::max(1, get_global_num_compute_intensive_cpus())
 }
 
 /// Resolve the indexing worker count, including environment defaults and the
@@ -103,18 +115,11 @@ fn default_num_workers() -> usize {
 /// ```
 pub fn resolve_num_workers(params: &InvertedIndexParams) -> usize {
     let max_workers = get_num_compute_intensive_cpus().max(1);
-    params
-        .num_workers
-        .unwrap_or(*LANCE_FTS_NUM_SHARDS)
-        .clamp(1, max_workers)
+    resolve_num_workers_with_cgroup(params, max_workers)
 }
 
 fn resolve_worker_memory_limit_bytes(params: &InvertedIndexParams, num_workers: usize) -> u64 {
-    let default_worker_memory_limit_bytes = *LANCE_FTS_PARTITION_SIZE << 20;
-    params
-        .memory_limit_mb
-        .map(|memory_limit_mb| (memory_limit_mb << 20) / num_workers as u64)
-        .unwrap_or(default_worker_memory_limit_bytes)
+    resolve_build_memory_policy(params, num_workers).worker_memory_limit_bytes
 }
 
 /// Merge the workers' leftover tail builders into as few partitions as the
@@ -131,10 +136,25 @@ fn resolve_worker_memory_limit_bytes(params: &InvertedIndexParams, num_workers: 
 /// together. Every two adjacent partitions then reach the budget, so the
 /// partition count stays below 2 * merged_memory / memory_limit_bytes + 1
 /// however many workers produced tails.
+#[cfg(test)]
 async fn merge_tail_partitions(
     tails: Vec<TailPartition>,
     memory_limit_bytes: u64,
 ) -> Result<Vec<InnerBuilder>> {
+    merge_tail_partitions_with_parallelism(
+        tails,
+        memory_limit_bytes,
+        get_num_compute_intensive_cpus().max(1),
+    )
+    .await
+}
+
+async fn merge_tail_partitions_with_parallelism(
+    tails: Vec<TailPartition>,
+    memory_limit_bytes: u64,
+    max_parallelism: usize,
+) -> Result<Vec<InnerBuilder>> {
+    let max_parallelism = max_parallelism.max(1);
     let mut builders = tails
         .into_iter()
         .map(|tail| tail.builder)
@@ -149,7 +169,7 @@ async fn merge_tail_partitions(
                 .into_iter()
                 .map(|group| spawn_cpu(move || merge_tail_group(group))),
         )
-        .buffered(get_num_compute_intensive_cpus().max(1))
+        .buffered(max_parallelism)
         .try_collect()
         .await?;
         if !merges_any {
@@ -225,6 +245,12 @@ pub struct InvertedIndexBuilder {
     src_store: Option<Arc<dyn IndexStore>>,
     progress: Arc<dyn IndexBuildProgress>,
     deleted_fragments: RoaringBitmap,
+    /// The column documents' identities are written under, derived from the
+    /// `index_version` the build will be committed at (see
+    /// [`Self::at_index_version`]). Defaults to the row-address domain every
+    /// fresh build is committed in, so only a build that will be labelled a
+    /// pre-migration version has to say so.
+    identity_column: &'static str,
 }
 
 impl InvertedIndexBuilder {
@@ -270,7 +296,26 @@ impl InvertedIndexBuilder {
             posting_tail_codec: format_version.posting_tail_codec(),
             progress: noop_progress(),
             deleted_fragments,
+            identity_column: ROW_ADDR,
         }
+    }
+
+    /// Build a segment that will be committed at `index_version`, which decides
+    /// the column documents' identities are written under.
+    ///
+    /// Taking the version rather than the column is what keeps the two from
+    /// being chosen in different places and disagreeing -- see
+    /// [`InvertedIndexPlugin::identity_column_for_version`](crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version).
+    pub fn at_index_version(mut self, index_version: u32) -> Self {
+        self.identity_column =
+            crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+                index_version,
+            );
+        self
+    }
+
+    pub(crate) fn identity_column(&self) -> &'static str {
+        self.identity_column
     }
 
     pub fn with_posting_tail_codec(mut self, posting_tail_codec: PostingTailCodec) -> Self {
@@ -297,6 +342,22 @@ impl InvertedIndexBuilder {
     pub fn with_progress(mut self, progress: Arc<dyn IndexBuildProgress>) -> Self {
         self.progress = progress;
         self
+    }
+
+    pub(super) fn into_created_index(
+        self,
+        files: Vec<IndexFile>,
+        index_version: u32,
+    ) -> Result<CreatedIndex> {
+        // The stored tokenizer parameters omit the posting format. Report the version
+        // this builder wrote, including when it preserved a non-default source format.
+        let params = self.params.format_version(self.format_version);
+        let details = pbold::InvertedIndexDetails::try_from(&params)?;
+        Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&details)?,
+            index_version,
+            files,
+        })
     }
 
     pub async fn update(
@@ -348,6 +409,39 @@ impl InvertedIndexBuilder {
         old_segments: &[Arc<InvertedIndex>],
         old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
     ) -> Result<Vec<IndexFile>> {
+        if old_data_filters.len() != old_segments.len() {
+            return Err(Error::invalid_input(format!(
+                "inverted merge: expected one old-data filter per source segment \
+                 (segments={}, filters={})",
+                old_segments.len(),
+                old_data_filters.len()
+            )));
+        }
+        let total = old_segments
+            .iter()
+            .map(|index| index.partitions.len() as u64)
+            .sum();
+        let sources = futures::stream::iter(
+            old_segments
+                .iter()
+                .cloned()
+                .zip(old_data_filters.iter().cloned())
+                .map(Ok),
+        );
+        self.update_from_source_stream(new_data, dest_store, sources.boxed(), Some(total))
+            .await
+    }
+
+    pub(super) async fn update_from_source_stream(
+        &mut self,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
+    ) -> Result<Vec<IndexFile>> {
         validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
@@ -358,9 +452,10 @@ impl InvertedIndexBuilder {
             self.params.lance_tokenizer = Some(doc_type.as_ref().to_string());
         }
 
-        let mut files = self
-            .merge_existing_segments(dest_store, old_segments, old_data_filters)
+        let (mut files, packed_partitions) = self
+            .merge_existing_segments(dest_store, sources, total_partitions)
             .await?;
+        let post_merge_partitions = self.new_partitions.len();
 
         let new_data = document_input(new_data, doc_col)?;
 
@@ -370,44 +465,224 @@ impl InvertedIndexBuilder {
         files.extend(self.update_index(new_data, dest_store).await?);
         self.progress.stage_complete("tokenize_docs").await?;
 
-        self.write(dest_store, files, FinalizeOptions::default())
+        // `merge_existing_segments` already packs source partitions up to the
+        // decoded memory budget. When `new_data` adds no partitions, skip the
+        // redundant second consolidation pass completely; when `new_data` does
+        // add partitions, only consolidate new partitions plus any under-filled
+        // merge tail instead of re-decoding already-packed merged partitions.
+        let finalize_options = if self.new_partitions.len() == post_merge_partitions {
+            FinalizeOptions::copy_only()
+        } else {
+            FinalizeOptions::default()
+        };
+        self.write_with_packed_partitions(dest_store, files, finalize_options, &packed_partitions)
             .await
     }
 
     async fn merge_existing_segments(
         &mut self,
         dest_store: &dyn IndexStore,
-        old_segments: &[Arc<InvertedIndex>],
-        old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
-    ) -> Result<Vec<IndexFile>> {
-        if old_data_filters.len() != old_segments.len() {
-            return Err(Error::invalid_input(format!(
-                "inverted merge: expected one old-data filter per source segment \
-                 (segments={}, filters={})",
-                old_segments.len(),
-                old_data_filters.len()
-            )));
-        }
+        mut sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
+    ) -> Result<(Vec<IndexFile>, BTreeSet<u64>)> {
         let num_workers = resolve_num_workers(&self.params);
-        let memory_limit_bytes = resolve_worker_memory_limit_bytes(&self.params, num_workers);
+        let policy = resolve_build_memory_policy(&self.params, num_workers);
+        let total_budget_bytes =
+            finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes);
+        let (_, group_max_decoded_bytes) =
+            consolidation_limits(policy.worker_memory_limit_bytes, total_budget_bytes);
+        let memory_limit_bytes = if let Some(cgroup_limit) = policy.constrained_cgroup_limit {
+            if self.params.memory_limit_mb.is_none() {
+                group_max_decoded_bytes
+            } else {
+                policy
+                    .worker_memory_limit_bytes
+                    .min((cgroup_limit / 16).max(1))
+            }
+        } else {
+            policy.worker_memory_limit_bytes
+        };
+        let dest_store = bounded_write_store(dest_store, policy.write_buffer_bytes)?;
+        let read_chunk_target_bytes =
+            constrained_posting_read_chunk_target_bytes(policy.constrained_cgroup_limit);
+        let write_target = self.partition_write_target();
         let mut merged: Option<InnerBuilder> = None;
         let mut files = Vec::new();
-        let total = old_segments
-            .iter()
-            .map(|index| index.partitions.len() as u64)
-            .sum();
+        let mut packed_partitions = BTreeSet::new();
         self.progress
-            .stage_start("merge_fts_partitions", Some(total), "partitions")
+            .stage_start("merge_fts_partitions", total_partitions, "partitions")
             .await?;
         let mut processed = 0;
-        for (index, old_data_filter) in old_segments.iter().zip(old_data_filters) {
+        while let Some((index, old_data_filter)) = sources.try_next().await? {
             if old_data_filter.is_none() {
                 self.deleted_fragments
                     .extend(index.deleted_fragments().iter());
             }
-            for partition in &index.partitions {
-                let mut partition_builder = partition.as_ref().clone().into_builder().await?;
-                if let Some(filter) = old_data_filter {
+            let partitions = match Arc::try_unwrap(index) {
+                Ok(owned) => owned.partitions,
+                Err(shared) => shared.partitions.clone(),
+            };
+            for partition in partitions {
+                let partition = Arc::unwrap_or_clone(partition);
+                let estimated_incoming = estimate_partition_decoded_bytes(&partition);
+
+                if estimated_incoming >= memory_limit_bytes && !partition.is_legacy() {
+                    let mut reserved_output_id: Option<u64> = None;
+                    let format_matches = partition.format_version().ok()
+                        == Some(self.format_version)
+                        && partition.inverted_list.block_size() == self.params.block_size
+                        && partition.token_set_format() == self.token_set_format
+                        && partition.docs.identity_column() == self.identity_column;
+                    if format_matches
+                        && partition
+                            .can_copy_unchanged(old_data_filter.as_ref())
+                            .await?
+                    {
+                        if policy.write_options.sequential_writes
+                            && let Some(accumulated) = merged.take()
+                        {
+                            let flushed_id = self
+                                .write_new_partition_with_options(
+                                    dest_store.as_ref(),
+                                    accumulated,
+                                    policy.write_options,
+                                    &mut files,
+                                )
+                                .await?;
+                            packed_partitions.insert(flushed_id);
+                        }
+                        let new_id = self
+                            .partition_id_allocator()
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            | self.fragment_mask.unwrap_or(0);
+                        let old_id = partition.id();
+                        let source_store = partition.store_arc();
+                        let mut copied_files = Vec::with_capacity(PARTITION_FILE_SUFFIXES.len());
+                        let mut copy_not_supported = false;
+                        for suffix in PARTITION_FILE_SUFFIXES {
+                            match source_store
+                                .copy_index_file_to_with_observer(
+                                    &partition_file_path(old_id, suffix),
+                                    &write_target.file_path(new_id, suffix),
+                                    dest_store.as_ref(),
+                                    self.progress.copy_observer(),
+                                )
+                                .await
+                            {
+                                Ok(file) => copied_files.push(file),
+                                Err(Error::NotSupported { .. }) => {
+                                    copy_not_supported = true;
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        if !copy_not_supported {
+                            drop(partition);
+                            files.extend(copied_files);
+                            self.new_partitions.push(new_id);
+                            packed_partitions.insert(new_id);
+                            processed += 1;
+                            self.progress
+                                .stage_progress("merge_fts_partitions", processed)
+                                .await?;
+                            continue;
+                        }
+                        // Custom stores that only implement same-name `copy_index_file`
+                        // return `NotSupported` for renamed copies; clean up any
+                        // partial files and fall back to the bounded streaming rewrite.
+                        if !copied_files.is_empty() {
+                            let partial_paths = copied_files.into_iter().map(|f| f.path).collect();
+                            delete_index_files_best_effort(&dest_store, partial_paths).await;
+                        }
+                        reserved_output_id = Some(new_id);
+                    }
+
+                    let can_stream_rewrite = partition.inverted_list.posting_tail_codec()
+                        == self.format_version.posting_tail_codec()
+                        && partition.inverted_list.block_size() == self.params.block_size
+                        && partition.token_set_format() == self.token_set_format
+                        && partition.docs.identity_column() == self.identity_column
+                        && validate_format_version_block_size(
+                            self.format_version,
+                            self.params.block_size,
+                        )
+                        .is_ok();
+                    if can_stream_rewrite {
+                        if let Some(accumulated) = merged.take() {
+                            let flushed_id = self
+                                .write_new_partition_with_options(
+                                    dest_store.as_ref(),
+                                    accumulated,
+                                    policy.write_options,
+                                    &mut files,
+                                )
+                                .await?;
+                            packed_partitions.insert(flushed_id);
+                        }
+                        let new_id = reserved_output_id.unwrap_or_else(|| {
+                            self.partition_id_allocator()
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                | self.fragment_mask.unwrap_or(0)
+                        });
+                        if let Some(rewritten_files) = partition
+                            .stream_filter_rewrite_to(
+                                dest_store.as_ref(),
+                                new_id,
+                                &write_target.posting_path(new_id),
+                                &write_target.token_path(new_id),
+                                &write_target.doc_path(new_id),
+                                self.format_version,
+                                old_data_filter.as_ref(),
+                                policy.write_options.posting_batch_bytes,
+                                *LANCE_FTS_POSTING_BATCH_ROWS,
+                                read_chunk_target_bytes,
+                            )
+                            .await?
+                        {
+                            self.new_partitions.push(new_id);
+                            packed_partitions.insert(new_id);
+                            files.extend(rewritten_files);
+                        }
+                        processed += 1;
+                        self.progress
+                            .stage_progress("merge_fts_partitions", processed)
+                            .await?;
+                        continue;
+                    }
+                }
+
+                // Flush accumulated state before decoding the incoming partition
+                // whenever the estimated combined size or doc count would exceed
+                // the budget, avoiding holding two full builders at once.
+                if let Some(accumulated) = merged.as_ref() {
+                    let would_exceed_estimated =
+                        accumulated.memory_size().saturating_add(estimated_incoming)
+                            >= memory_limit_bytes;
+                    let would_exceed_docs =
+                        accumulated.docs.len().saturating_add(partition.docs.len())
+                            > u32::MAX as usize;
+                    if would_exceed_estimated || would_exceed_docs {
+                        let accumulated = merged.take().expect("checked Some above");
+                        let flushed_id = self
+                            .write_new_partition_with_options(
+                                dest_store.as_ref(),
+                                accumulated,
+                                policy.write_options,
+                                &mut files,
+                            )
+                            .await?;
+                        packed_partitions.insert(flushed_id);
+                    }
+                }
+
+                let mut partition_builder = partition
+                    .into_builder_for_format(self.format_version)
+                    .await?;
+                if let Some(filter) = &old_data_filter {
                     partition_builder.filter_old_data(filter).await?;
                 }
                 if !partition_builder.is_empty() {
@@ -424,9 +699,22 @@ impl InvertedIndexBuilder {
                                 > u32::MAX as usize;
                             if would_exceed_memory || would_exceed_doc_ids {
                                 merged = Some(partition_builder);
-                                files.extend(
-                                    self.write_new_partition(dest_store, accumulated).await?,
-                                );
+                                let flushed_id = self
+                                    .write_new_partition_with_options(
+                                        dest_store.as_ref(),
+                                        accumulated,
+                                        policy.write_options,
+                                        &mut files,
+                                    )
+                                    .await?;
+                                packed_partitions.insert(flushed_id);
+                            } else if policy.write_options.sequential_writes {
+                                // Under constrained cgroups, writes are serialized and
+                                // builders are small (<= 16 MiB), so merging inline
+                                // avoids bouncing builder allocations across extra
+                                // rayon thread arenas.
+                                accumulated.merge_from(partition_builder)?;
+                                merged = Some(accumulated);
                             } else {
                                 // `merge_from` remaps token ids into a unified
                                 // dictionary and concatenates posting lists across
@@ -447,6 +735,20 @@ impl InvertedIndexBuilder {
                         }
                         None => merged = Some(partition_builder),
                     }
+                    if let Some(accumulated) = merged.as_ref()
+                        && accumulated.memory_size() >= memory_limit_bytes
+                    {
+                        let accumulated = merged.take().expect("checked Some above");
+                        let flushed_id = self
+                            .write_new_partition_with_options(
+                                dest_store.as_ref(),
+                                accumulated,
+                                policy.write_options,
+                                &mut files,
+                            )
+                            .await?;
+                        packed_partitions.insert(flushed_id);
+                    }
                 }
                 processed += 1;
                 self.progress
@@ -456,27 +758,41 @@ impl InvertedIndexBuilder {
         }
 
         if let Some(builder) = merged {
-            files.extend(self.write_new_partition(dest_store, builder).await?);
+            let tail_is_packed = builder.memory_size() >= memory_limit_bytes;
+            let tail_id = self
+                .write_new_partition_with_options(
+                    dest_store.as_ref(),
+                    builder,
+                    policy.write_options,
+                    &mut files,
+                )
+                .await?;
+            if tail_is_packed {
+                packed_partitions.insert(tail_id);
+            }
         }
         self.progress.stage_complete("merge_fts_partitions").await?;
-        Ok(files)
+        Ok((files, packed_partitions))
     }
 
-    async fn write_new_partition(
+    async fn write_new_partition_with_options(
         &mut self,
         dest_store: &dyn IndexStore,
         mut builder: InnerBuilder,
-    ) -> Result<Vec<IndexFile>> {
+        write_options: PartitionWriteOptions,
+        files: &mut Vec<IndexFile>,
+    ) -> Result<u64> {
         let partition_id = self
             .partition_id_allocator()
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             | self.fragment_mask.unwrap_or(0);
         builder.set_id(partition_id);
-        let files = builder
-            .write_to(dest_store, self.partition_write_target())
+        let partition_files = builder
+            .write_to_with_options(dest_store, self.partition_write_target(), write_options)
             .await?;
         self.new_partitions.push(partition_id);
-        Ok(files)
+        files.extend(partition_files);
+        Ok(partition_id)
     }
 
     fn partition_write_target(&self) -> PartitionWriteTarget {
@@ -541,24 +857,32 @@ impl InvertedIndexBuilder {
             return Ok(output.files);
         }
         let num_workers = resolve_num_workers(&self.params);
+        let policy = resolve_build_memory_policy(&self.params, num_workers);
         let tokenizer = self.params.build()?;
         let with_position = self.params.with_position;
-        let worker_memory_limit_bytes =
-            resolve_worker_memory_limit_bytes(&self.params, num_workers);
+        let worker_memory_limit_bytes = policy.worker_memory_limit_bytes;
+        let flush_semaphore = policy
+            .write_options
+            .sequential_writes
+            .then(|| Arc::new(tokio::sync::Semaphore::new(1)));
         let worker_config = IndexWorkerConfig {
             with_position,
             format_version: self.format_version,
             fragment_mask: self.fragment_mask,
             token_set_format: self.token_set_format,
             worker_memory_limit_bytes,
+            single_doc_memory_limit_bytes: policy.single_doc_memory_limit_bytes,
+            write_options: policy.write_options,
             block_size: self.params.block_size,
             coordinate_rank: document_coordinate_rank(&stream.schema()),
+            identity_column: self.identity_column,
         };
         let id_alloc = self.partition_id_allocator();
         let tokenized_count = Arc::new(AtomicU64::new(0));
         let (sender, receiver) = async_channel::bounded(num_workers);
-        let dest_store = dest_store.clone_arc();
+        let dest_store = bounded_write_store(dest_store, policy.write_buffer_bytes)?;
         let mut index_tasks = JoinSet::new();
+        let stop = pipeline::Stop::default();
         for _ in 0..num_workers {
             let tokenizer = tokenizer.clone();
             let receiver: async_channel::Receiver<RecordBatch> = receiver.clone();
@@ -566,22 +890,42 @@ impl InvertedIndexBuilder {
             let id_alloc = id_alloc.clone();
             let progress = self.progress.clone();
             let tokenized_count = tokenized_count.clone();
+            let stop = stop.clone();
+            let flush_semaphore = flush_semaphore.clone();
             index_tasks.spawn(capture_compute_concurrency(async move {
-                let mut worker =
-                    IndexWorker::new(tokenizer, dest_store, id_alloc, worker_config).await?;
-                while let Ok(batch) = receiver.recv().await {
-                    let num_rows = batch.num_rows();
-                    worker.process_batch(batch).await?;
-                    let tokenized_count = tokenized_count
-                        .fetch_add(num_rows as u64, std::sync::atomic::Ordering::Relaxed)
-                        + num_rows as u64;
-                    progress
-                        .stage_progress("tokenize_docs", tokenized_count)
-                        .await?;
-                    // A ready async-channel receiver does not consume Tokio's cooperative budget.
-                    tokio::task::yield_now().await;
+                let result = async {
+                    let mut worker =
+                        IndexWorker::new(tokenizer, dest_store, id_alloc, worker_config).await?;
+                    worker.flush_semaphore = flush_semaphore;
+                    loop {
+                        let batch = tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                            batch = receiver.recv() => match batch {
+                                Ok(batch) => batch,
+                                Err(_) => break,
+                            },
+                        };
+                        let num_rows = batch.num_rows();
+                        worker.process_batch(batch).await?;
+                        let tokenized_count = tokenized_count
+                            .fetch_add(num_rows as u64, std::sync::atomic::Ordering::Relaxed)
+                            + num_rows as u64;
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                            result = progress.stage_progress("tokenize_docs", tokenized_count) => result?,
+                        }
+                        // A ready async-channel receiver does not consume Tokio's cooperative budget.
+                        tokio::task::yield_now().await;
+                    }
+                    worker.finish().await
                 }
-                worker.finish().await
+                .await;
+                if result.is_err() {
+                    stop.cancel();
+                }
+                result
             }));
         }
 
@@ -597,19 +941,46 @@ impl InvertedIndexBuilder {
             let mut total_num_rows = 0;
             let start = std::time::Instant::now();
             loop {
-                let batch = match stream.try_next().await {
+                let next_batch = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    batch = stream.try_next() => batch,
+                };
+                let batch = match next_batch {
                     Ok(Some(batch)) => batch,
                     Ok(None) => break,
                     Err(err) => {
                         drop(stream);
                         drop(sender);
-                        index_tasks.shutdown().await;
+                        stop.cancel();
+                        // A failed build can reclaim its output once we return. Let
+                        // pending writes finish instead of detaching their publication.
+                        while index_tasks.join_next().await.is_some() {}
                         return Err(err.into());
                     }
                 };
                 let num_rows = batch.num_rows();
 
-                if sender.send(batch).await.is_err() {
+                // Split oversized input batches with zero-copy Arrow slicing so
+                // single-batch streams fan out across all indexing workers
+                // instead of starving `num_workers - 1` cores.
+                const MAX_WORKER_BATCH_ROWS: usize = 4096;
+                let mut channel_closed = false;
+                if num_workers > 1 && num_rows > MAX_WORKER_BATCH_ROWS {
+                    let mut offset = 0usize;
+                    while offset < num_rows {
+                        let len = (num_rows - offset).min(MAX_WORKER_BATCH_ROWS);
+                        let slice = batch.slice(offset, len);
+                        if sender.send(slice).await.is_err() {
+                            channel_closed = true;
+                            break;
+                        }
+                        offset += len;
+                    }
+                } else if sender.send(batch).await.is_err() {
+                    channel_closed = true;
+                }
+                if channel_closed {
                     // this only happens if all workers have exited,
                     // so we don't return the send error here,
                     // avoiding hiding the real error from workers.
@@ -636,16 +1007,19 @@ impl InvertedIndexBuilder {
             let start = std::time::Instant::now();
             let mut tail_partitions = Vec::new();
             let mut files = Vec::new();
+            let mut first_error = None;
             while let Some(index_task) = index_tasks.join_next().await {
                 let output = match index_task {
                     Ok(Ok(output)) => output,
                     Ok(Err(err)) => {
-                        index_tasks.shutdown().await;
-                        return Err(err);
+                        stop.cancel();
+                        first_error.get_or_insert(err);
+                        continue;
                     }
                     Err(err) => {
-                        index_tasks.shutdown().await;
-                        return Err(err.into());
+                        stop.cancel();
+                        first_error.get_or_insert(err.into());
+                        continue;
                     }
                 };
                 self.new_partitions.extend(output.partitions);
@@ -654,26 +1028,57 @@ impl InvertedIndexBuilder {
                     tail_partitions.push(tail_partition);
                 }
             }
-            let merged_tail_partitions =
-                merge_tail_partitions(tail_partitions, worker_memory_limit_bytes).await?;
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            let tail_merge_parallelism = if policy.write_options.sequential_writes {
+                1
+            } else {
+                get_num_compute_intensive_cpus().max(1)
+            };
+            let merged_tail_partitions = merge_tail_partitions_with_parallelism(
+                tail_partitions,
+                worker_memory_limit_bytes,
+                tail_merge_parallelism,
+            )
+            .await?;
             // Tail partitions hold most of the data when workers rarely hit the
             // flush threshold; writing them one at a time serializes the
             // posting-list compression of nearly the whole index behind a
-            // single producer thread. Compress and write them concurrently.
+            // single producer thread. Compress and write them concurrently
+            // unless constrained-cgroup policy serializes partition writes.
             let write_target = self.partition_write_target();
+            let write_options = policy.write_options;
+            let tail_write_parallelism = if write_options.sequential_writes {
+                1
+            } else {
+                get_num_compute_intensive_cpus().clamp(1, 16)
+            };
             let mut tail_writes =
                 futures::stream::iter(merged_tail_partitions.into_iter().map(|mut builder| {
                     let dest_store = dest_store.clone();
                     async move {
                         let partition_id = builder.id();
-                        let files = builder.write_to(dest_store.as_ref(), write_target).await?;
+                        let files = builder
+                            .write_to_with_options(dest_store.as_ref(), write_target, write_options)
+                            .await?;
                         Result::Ok((partition_id, files))
                     }
                 }))
-                .buffer_unordered(get_num_compute_intensive_cpus().clamp(1, 16));
-            while let Some((partition_id, partition_files)) = tail_writes.try_next().await? {
-                self.new_partitions.push(partition_id);
-                files.extend(partition_files);
+                .buffer_unordered(tail_write_parallelism);
+            while let Some(result) = tail_writes.next().await {
+                match result {
+                    Ok((partition_id, partition_files)) => {
+                        self.new_partitions.push(partition_id);
+                        files.extend(partition_files);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
             log::info!("wait workers indexing elapsed: {:?}", start.elapsed());
             Result::Ok(files)
@@ -710,23 +1115,65 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
+        validate_format_version_block_size(self.format_version, self.params.block_size)?;
+        let target = self.partition_write_target();
+        let posting_schema = inverted_list_schema_for_version_with_block_size(
+            self.params.with_position,
+            self.format_version,
+            self.params.block_size,
+        );
+        let can_copy = target == PartitionWriteTarget::Staged
+            || !src_store.is_same_storage_binding(dest_store);
         let mut files = Vec::new();
-        for part in self.partitions.iter() {
+        // A deletion requires a full posting builder. Finish writing each
+        // partition before loading the next so only one builder stays resident.
+        for &part_id in &self.partitions {
+            let reader = src_store.open_index_file(&doc_file_path(part_id)).await?;
+            let mut docs = DocSet::load(reader, false, None).await?;
+            let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
+            if can_copy && docs.remap(&resolved).is_empty() {
+                let posting_src = posting_file_path(part_id);
+                let source_schema =
+                    Schema::from(src_store.open_index_file(&posting_src).await?.schema());
+                // Keep the copy path for partitions already in the segment's
+                // write format. Older distributed partitions can need a rewrite
+                // even when every document keeps its slot.
+                if source_schema == *posting_schema {
+                    drop(resolved);
+                    let token_src = token_file_path(part_id);
+                    let posting_dst = target.posting_path(part_id);
+                    let token_dst = target.token_path(part_id);
+                    let doc_dst = target.doc_path(part_id);
+                    let (posting_file, token_file, doc_file) = tokio::try_join!(
+                        src_store.copy_index_file_to(&posting_src, &posting_dst, dest_store),
+                        src_store.copy_index_file_to(&token_src, &token_dst, dest_store),
+                        InnerBuilder::write_docs_inner(
+                            part_id,
+                            docs.identity_column(),
+                            dest_store,
+                            &docs,
+                            &doc_dst,
+                        ),
+                    )?;
+                    files.extend([posting_file, token_file, doc_file]);
+                    continue;
+                }
+            }
+            drop(docs);
+
             let part = InvertedPartition::load(
                 src_store.clone(),
-                *part,
+                part_id,
                 None,
                 &LanceCache::no_cache(),
                 self.token_set_format,
             )
             .await?;
-            let mut builder = part.into_builder().await?;
-            builder.remap_with(mapping).await?;
-            files.extend(
-                builder
-                    .write_to(dest_store, self.partition_write_target())
-                    .await?,
-            );
+            let format_version = part.remap_format(self.format_version, self.params.block_size)?;
+            let mut builder = part.into_builder_for_format(format_version).await?;
+            builder.remap(&resolved).await?;
+            drop(resolved);
+            files.extend(builder.write_to(dest_store, target).await?);
         }
         if self.fragment_mask.is_none() {
             files.push(self.write_metadata(dest_store, &self.partitions).await?);
@@ -923,8 +1370,20 @@ impl InvertedIndexBuilder {
     async fn write(
         &self,
         dest_store: &dyn IndexStore,
+        files: Vec<IndexFile>,
+        options: FinalizeOptions,
+    ) -> Result<Vec<IndexFile>> {
+        let empty = BTreeSet::new();
+        self.write_with_packed_partitions(dest_store, files, options, &empty)
+            .await
+    }
+
+    async fn write_with_packed_partitions(
+        &self,
+        dest_store: &dyn IndexStore,
         mut files: Vec<IndexFile>,
         options: FinalizeOptions,
+        packed_partitions: &BTreeSet<u64>,
     ) -> Result<Vec<IndexFile>> {
         let mut partitions = Vec::with_capacity(self.partitions.len() + self.new_partitions.len());
         partitions.extend_from_slice(&self.partitions);
@@ -935,8 +1394,13 @@ impl InvertedIndexBuilder {
         // Distributed workers leave consolidation to their shared finalizer.
         let obsolete =
             if target == PartitionWriteTarget::Final && options.consolidate_small_partitions {
-                self.consolidate_updated_partitions(dest_store, &mut partitions, &mut files)
-                    .await?
+                self.consolidate_updated_partitions(
+                    dest_store,
+                    &mut partitions,
+                    &mut files,
+                    packed_partitions,
+                )
+                .await?
             } else {
                 self.progress
                     .stage_start(
@@ -989,6 +1453,7 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         partitions: &mut Vec<u64>,
         files: &mut Vec<IndexFile>,
+        packed_partitions: &BTreeSet<u64>,
     ) -> Result<Vec<String>> {
         self.progress
             .stage_start("copy_partitions", None, "partitions")
@@ -1037,13 +1502,18 @@ impl InvertedIndexBuilder {
                     .await?;
             }
         }
-        let memory_limit_bytes =
-            resolve_worker_memory_limit_bytes(&self.params, resolve_num_workers(&self.params));
+        let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
+        let memory_limit_bytes = policy.worker_memory_limit_bytes;
         let total_budget_bytes = finalize_budget_bytes(&self.params, memory_limit_bytes);
         let (candidate_max_stored_bytes, group_max_decoded_bytes) =
             consolidation_limits(memory_limit_bytes, total_budget_bytes);
+        let candidate_ids: Vec<u64> = partitions
+            .iter()
+            .copied()
+            .filter(|id| !packed_partitions.contains(id))
+            .collect();
         let plan = plan_finalize(
-            partition_file_sizes(partitions, &input_files, PartitionWriteTarget::Final)?,
+            partition_file_sizes(&candidate_ids, &input_files, PartitionWriteTarget::Final)?,
             candidate_max_stored_bytes,
             group_max_decoded_bytes,
         );
@@ -1087,7 +1557,12 @@ impl InvertedIndexBuilder {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| Error::index("FTS partition id overflow".to_owned()))?;
-        *partitions = plan.copies.iter().map(|(old_id, _)| *old_id).collect();
+        *partitions = partitions
+            .iter()
+            .copied()
+            .filter(|id| packed_partitions.contains(id))
+            .chain(plan.copies.iter().map(|(old_id, _)| *old_id))
+            .collect();
         let total_files = plan
             .groups
             .iter()
@@ -1120,13 +1595,22 @@ impl InvertedIndexBuilder {
                     }
                 }
             }
-            let destination = dest_store.clone_arc();
+            let destination = bounded_write_store(dest_store, policy.write_buffer_bytes)?;
+            let consolidate_memory_limit_bytes = if policy.constrained_cgroup_limit.is_some()
+                && self.params.memory_limit_mb.is_none()
+            {
+                group_max_decoded_bytes
+            } else {
+                memory_limit_bytes
+            };
             let (ids, merged_files) = consolidate_group(
                 destination.clone(),
                 group,
                 &budget,
-                memory_limit_bytes,
+                consolidate_memory_limit_bytes,
                 self.token_set_format,
+                self.format_version,
+                policy.write_options,
                 &progress,
                 match &self.src_store {
                     Some(store) => ConsolidationSource::Incremental {
@@ -1169,6 +1653,12 @@ pub struct InnerBuilder {
     pub(super) tokens: TokenDictionary,
     pub(crate) posting_lists: Vec<PostingListBuilder>,
     pub(crate) docs: DocSet,
+    /// The column the documents' identities are written under, which follows
+    /// the `index_version` the build will be committed at. Defaults to
+    /// [`ROW_ADDR`] like [`InvertedIndexBuilder`]; the build sets it through
+    /// [`Self::with_identity_column`], and a partition reloaded for a rewrite
+    /// keeps the name its own file carries.
+    identity_column: &'static str,
 }
 
 impl InnerBuilder {
@@ -1232,7 +1722,16 @@ impl InnerBuilder {
             tokens: TokenDictionary::default(),
             posting_lists: Vec::new(),
             docs: DocSet::default(),
+            identity_column: ROW_ADDR,
         }
+    }
+
+    /// Write the documents' identities under `identity_column` (see
+    /// [`DocSet::to_batch`]). Must agree with the `index_version` the finished
+    /// segment is committed with.
+    pub fn with_identity_column(mut self, identity_column: &'static str) -> Self {
+        self.identity_column = identity_column;
+        self
     }
 
     pub fn new_with_posting_tail_codec(
@@ -1383,7 +1882,20 @@ impl InnerBuilder {
             tokens,
             posting_lists,
             docs,
+            identity_column,
         } = other;
+
+        // A merged partition writes one schema, and every partition in one
+        // operation is built at a single `index_version`, so the two names
+        // always agree. Checking rather than adopting one side is what stops a
+        // mismatch from being silently resolved into a segment whose column
+        // contradicts its version.
+        if self.identity_column != identity_column {
+            return Err(Error::index(format!(
+                "cannot merge partitions with mismatched document identity columns: {} vs {}",
+                self.identity_column, identity_column
+            )));
+        }
 
         if self.with_position != with_position {
             return Err(Error::index(format!(
@@ -1476,12 +1988,23 @@ impl InnerBuilder {
         store: &dyn IndexStore,
         target: PartitionWriteTarget,
     ) -> Result<Vec<IndexFile>> {
+        self.write_to_with_options(store, target, PartitionWriteOptions::default())
+            .await
+    }
+
+    async fn write_to_with_options(
+        &mut self,
+        store: &dyn IndexStore,
+        target: PartitionWriteTarget,
+        write_options: PartitionWriteOptions,
+    ) -> Result<Vec<IndexFile>> {
         let schema = inverted_list_schema_for_version_with_block_size(
             self.with_position,
             self.format_version,
             self.block_size,
         );
-        self.write_to_with_schema(store, target, schema).await
+        self.write_to_with_schema_and_options(store, target, schema, write_options)
+            .await
     }
 
     async fn write_to_with_schema(
@@ -1490,19 +2013,73 @@ impl InnerBuilder {
         target: PartitionWriteTarget,
         schema: SchemaRef,
     ) -> Result<Vec<IndexFile>> {
-        let docs = Arc::new(std::mem::take(&mut self.docs));
-        let files = vec![
-            self.write_posting_lists(store, docs.clone(), &target.posting_path(self.id), schema)
-                .await?,
-            self.write_tokens(store, &target.token_path(self.id))
-                .await?,
-            self.write_docs(store, docs, &target.doc_path(self.id))
-                .await?,
-        ];
-        Ok(files)
+        self.write_to_with_schema_and_options(
+            store,
+            target,
+            schema,
+            PartitionWriteOptions::default(),
+        )
+        .await
     }
 
-    #[instrument(level = "debug", skip_all)]
+    async fn write_to_with_schema_and_options(
+        &mut self,
+        store: &dyn IndexStore,
+        target: PartitionWriteTarget,
+        schema: SchemaRef,
+        write_options: PartitionWriteOptions,
+    ) -> Result<Vec<IndexFile>> {
+        let id = self.id;
+        let with_position = self.with_position;
+        let format_version = self.format_version;
+        let token_set_format = self.token_set_format;
+        let identity_column = self.identity_column;
+        let docs = Arc::new(std::mem::take(&mut self.docs));
+        let posting_lists = std::mem::take(&mut self.posting_lists);
+        let tokens = std::mem::take(&mut self.tokens);
+        let posting_path = target.posting_path(id);
+        let token_path = target.token_path(id);
+        let doc_path = target.doc_path(id);
+        if write_options.sequential_writes {
+            let posting_file = Self::write_posting_lists_inner(
+                id,
+                with_position,
+                format_version,
+                posting_lists,
+                store,
+                docs.clone(),
+                &posting_path,
+                schema,
+                write_options,
+            )
+            .await?;
+            let token_file =
+                Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path).await?;
+            let doc_file =
+                Self::write_docs_inner(id, identity_column, store, &docs, &doc_path).await?;
+            return Ok(vec![posting_file, token_file, doc_file]);
+        }
+        // Keep sibling writes alive through a failure so the caller can safely
+        // reclaim the directory after the build returns.
+        let (posting_file, token_file, doc_file) = tokio::join!(
+            Self::write_posting_lists_inner(
+                id,
+                with_position,
+                format_version,
+                posting_lists,
+                store,
+                docs.clone(),
+                &posting_path,
+                schema,
+                write_options,
+            ),
+            Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path),
+            Self::write_docs_inner(id, identity_column, store, &docs, &doc_path),
+        );
+        Ok(vec![posting_file?, token_file?, doc_file?])
+    }
+
+    #[cfg(test)]
     async fn write_posting_lists(
         &mut self,
         store: &dyn IndexStore,
@@ -1510,22 +2087,47 @@ impl InnerBuilder {
         path: &str,
         schema: SchemaRef,
     ) -> Result<IndexFile> {
-        let id = self.id;
-        let mut writer = store.new_index_file(path, schema.clone()).await?;
         let posting_lists = std::mem::take(&mut self.posting_lists);
+        Self::write_posting_lists_inner(
+            self.id,
+            self.with_position,
+            self.format_version,
+            posting_lists,
+            store,
+            docs,
+            path,
+            schema,
+            PartitionWriteOptions::default(),
+        )
+        .await
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    #[allow(clippy::too_many_arguments)]
+    async fn write_posting_lists_inner(
+        id: u64,
+        with_position: bool,
+        format_version: InvertedListFormatVersion,
+        posting_lists: Vec<PostingListBuilder>,
+        store: &dyn IndexStore,
+        docs: Arc<DocSet>,
+        path: &str,
+        schema: SchemaRef,
+        write_options: PartitionWriteOptions,
+    ) -> Result<IndexFile> {
+        let mut writer = store.new_index_file(path, schema.clone()).await?;
 
         log::info!(
             "writing {} posting lists of partition {}, with position {}",
             posting_lists.len(),
             id,
-            self.with_position
+            with_position
         );
-        let with_position = self.with_position;
-        let format_version = self.format_version;
         let docs_for_batches = docs.clone();
         let schema_for_batches = schema.clone();
         let batch_rows = *LANCE_FTS_POSTING_BATCH_ROWS;
-        let (tx, rx) = async_channel::bounded(*LANCE_FTS_WRITE_QUEUE_SIZE);
+        let posting_batch_bytes = write_options.posting_batch_bytes.max(1);
+        let (tx, rx) = async_channel::bounded(write_options.write_queue_size.max(1));
         // The producer builds posting-list batches on the CPU pool and hands them
         // to the writer through a bounded channel. Each batch is built inside its
         // own `spawn_cpu` call and dispatched with an async `send().await` instead
@@ -1561,8 +2163,8 @@ impl InnerBuilder {
                             format_version,
                         )?;
                         if batch_builder.len() >= batch_rows
-                            || (format_version == InvertedListFormatVersion::V3
-                                && batch_builder.payload_bytes() >= POSTING_BATCH_BYTES)
+                            || (format_version.uses_shared_position_stream()
+                                && batch_builder.payload_bytes() >= posting_batch_bytes)
                         {
                             batch = Some(batch_builder.finish()?);
                             break;
@@ -1623,10 +2225,14 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_tokens(&mut self, store: &dyn IndexStore, path: &str) -> Result<IndexFile> {
-        log::info!("writing tokens of partition {}", self.id);
-        let tokens = std::mem::take(&mut self.tokens);
-        let token_set_format = self.token_set_format;
+    async fn write_tokens_inner(
+        id: u64,
+        token_set_format: TokenSetFormat,
+        tokens: TokenDictionary,
+        store: &dyn IndexStore,
+        path: &str,
+    ) -> Result<IndexFile> {
+        log::info!("writing tokens of partition {}", id);
         // Sorting the tokens and building the FST takes seconds for a partition
         // with millions of tokens. Tail partitions are written concurrently from
         // one task, so doing it inline would serialize all of them.
@@ -1637,14 +2243,15 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_docs(
-        &mut self,
+    pub(super) async fn write_docs_inner(
+        id: u64,
+        identity_column: &'static str,
         store: &dyn IndexStore,
-        docs: Arc<DocSet>,
+        docs: &DocSet,
         path: &str,
     ) -> Result<IndexFile> {
-        log::info!("writing docs of partition {}", self.id);
-        let batch = docs.to_batch()?;
+        log::info!("writing docs of partition {}", id);
+        let batch = docs.to_batch(identity_column)?;
         let mut writer = store.new_index_file(path, batch.schema()).await?;
         writer.write_record_batch(batch).await?;
         writer
@@ -1684,6 +2291,7 @@ impl PartitionWriteTarget {
 }
 
 struct IndexWorker {
+    identity_column: &'static str,
     tokenizer: Box<dyn LanceTokenizer>,
     dest_store: Arc<dyn IndexStore>,
     id_alloc: Arc<AtomicU64>,
@@ -1693,6 +2301,9 @@ struct IndexWorker {
     schema: SchemaRef,
     memory_size: u64,
     worker_memory_limit_bytes: u64,
+    single_doc_memory_limit_bytes: Option<u64>,
+    write_options: PartitionWriteOptions,
+    flush_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     total_doc_length: usize,
     fragment_mask: Option<u64>,
     token_set_format: TokenSetFormat,
@@ -1725,8 +2336,11 @@ struct IndexWorkerConfig {
     fragment_mask: Option<u64>,
     token_set_format: TokenSetFormat,
     worker_memory_limit_bytes: u64,
+    single_doc_memory_limit_bytes: Option<u64>,
+    write_options: PartitionWriteOptions,
     block_size: usize,
     coordinate_rank: usize,
+    identity_column: &'static str,
 }
 
 impl IndexWorker {
@@ -1783,10 +2397,12 @@ impl IndexWorker {
             config.token_set_format,
             config.format_version,
             config.block_size,
-        );
+        )
+        .with_identity_column(config.identity_column);
         builder.docs = DocSet::with_coordinate_rank(config.coordinate_rank);
 
         Ok(Self {
+            identity_column: config.identity_column,
             tokenizer,
             dest_store,
             builder,
@@ -1796,6 +2412,9 @@ impl IndexWorker {
             schema,
             memory_size: 0,
             worker_memory_limit_bytes: config.worker_memory_limit_bytes,
+            single_doc_memory_limit_bytes: config.single_doc_memory_limit_bytes,
+            write_options: config.write_options,
+            flush_semaphore: None,
             total_doc_length: 0,
             fragment_mask: config.fragment_mask,
             token_set_format: config.token_set_format,
@@ -1815,7 +2434,7 @@ impl IndexWorker {
 
     async fn process_batch(&mut self, batch: RecordBatch) -> Result<()> {
         let doc_col = batch.column(0);
-        let row_id_col = batch[ROW_ID].as_primitive::<datatypes::UInt64Type>();
+        let row_id_col = batch[ROW_ADDR].as_primitive::<datatypes::UInt64Type>();
         let doc_index_columns = (0..self.coordinate_rank)
             .map(|rank| {
                 let column_name = doc_index_storage_column(rank);
@@ -1870,8 +2489,7 @@ impl IndexWorker {
             }
             data_type => {
                 return Err(Error::index(format!(
-                    "expect data type String, LargeString, List(String), or LargeList(String) but got {}",
-                    data_type
+                    "expected Utf8, LargeUtf8, Utf8View, or a List or LargeList of these types, got {data_type}"
                 )));
             }
         }
@@ -1886,11 +2504,10 @@ impl IndexWorker {
     ) -> Result<()> {
         let docs = doc_col.as_list::<Offset>();
         match docs.value_type() {
-            datatypes::DataType::Utf8 | datatypes::DataType::LargeUtf8 => {}
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
             data_type => {
                 return Err(Error::index(format!(
-                    "expect list item data type String or LargeString but got {}",
-                    data_type
+                    "expected list items of type Utf8, LargeUtf8, or Utf8View, got {data_type}"
                 )));
             }
         }
@@ -1957,11 +2574,16 @@ impl IndexWorker {
                 let block_size = builder.block_size;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
-                        let position = Self::checked_token_position(row_id, token.position)?;
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
+                        let position = match Self::checked_token_position(row_id, token.position) {
+                            Ok(position) => position,
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
+                        };
                         let token_id = builder.tokens.get_or_add(&token.text);
                         if token_id as usize == builder.posting_lists.len() {
                             let old_posting_lists_overhead_size = (builder.posting_lists.capacity()
@@ -1984,21 +2606,34 @@ impl IndexWorker {
                             );
                         }
                         let posting_list = &mut builder.posting_lists[token_id as usize];
-                        let old_posting_memory_size = posting_list.size();
-                        if posting_list.add_occurrence(doc_id, position)? {
-                            token_ids.push(token_id);
+                        match posting_list.add_occurrence_with_size_delta(doc_id, position) {
+                            Ok((is_new_doc, delta)) => {
+                                if is_new_doc {
+                                    token_ids.push(token_id);
+                                }
+                                posting_memory_delta += delta;
+                            }
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
                         }
-                        let new_posting_memory_size = posting_list.size();
-                        posting_memory_delta +=
-                            new_posting_memory_size as i64 - old_posting_memory_size as i64;
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };
@@ -2026,20 +2661,27 @@ impl IndexWorker {
                 let token_ids = &mut self.token_ids;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
                         let token_id = builder.tokens.get_or_add(&token.text);
                         token_ids.push(token_id);
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };
@@ -2156,15 +2798,19 @@ impl IndexWorker {
         self.trim_temporary_buffers();
         self.adjust_tracked_memory_size(old_temporary_memory_size, self.temporary_memory_size());
 
-        if self.builder.docs.len() == 1 && self.memory_size > self.worker_memory_limit_bytes {
+        if let Some(single_doc_limit) = self.single_doc_memory_limit_bytes
+            && self.builder.docs.len() == 1
+            && self.memory_size > single_doc_limit
+        {
             return Err(Error::invalid_input(format!(
                 "single document row_id={} exceeds worker memory limit: {} > {} bytes",
-                row_id, self.memory_size, self.worker_memory_limit_bytes
+                row_id, self.memory_size, single_doc_limit
             )));
         }
 
         if self.builder.docs.len() as u32 == u32::MAX
-            || (!builder_was_empty && self.memory_size >= self.worker_memory_limit_bytes)
+            || (self.memory_size >= self.worker_memory_limit_bytes
+                && (!builder_was_empty || self.single_doc_memory_limit_bytes.is_none()))
         {
             self.flush().await?;
         }
@@ -2194,7 +2840,8 @@ impl IndexWorker {
             self.token_set_format,
             format_version,
             block_size,
-        );
+        )
+        .with_identity_column(self.identity_column);
         replacement.docs = DocSet::with_coordinate_rank(self.coordinate_rank);
         let builder = std::mem::replace(&mut self.builder, replacement);
         if let Some(sender) = &self.run_sender {
@@ -2207,8 +2854,19 @@ impl IndexWorker {
         } else {
             PartitionWriteTarget::Final
         };
+        let _flush_permit = if let Some(semaphore) = &self.flush_semaphore {
+            Some(
+                semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::internal("FTS flush semaphore closed".to_owned()))?,
+            )
+        } else {
+            None
+        };
         let files = builder
-            .write_to(self.dest_store.as_ref(), target)
+            .write_to_with_options(self.dest_store.as_ref(), target, self.write_options)
             .await
             .map_err(|err| {
                 Error::execution(format!(
@@ -2537,7 +3195,7 @@ pub(crate) fn posting_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, INVERT_LIST_FILE)
 }
 
-pub(crate) fn doc_file_path(partition_id: u64) -> String {
+pub fn doc_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, DOCS_FILE)
 }
 
@@ -2617,6 +3275,15 @@ fn estimated_decoded_bytes(stored_bytes: u64) -> u64 {
     stored_bytes.saturating_mul(DECODED_PER_STORED_NUM) / DECODED_PER_STORED_DEN
 }
 
+fn estimate_partition_decoded_bytes(partition: &InvertedPartition) -> u64 {
+    let posting_bytes = estimated_decoded_bytes(partition.inverted_list.posting_data_size_bytes());
+    let token_bytes = (partition.tokens.len() as u64).saturating_mul(64);
+    let doc_bytes = (partition.docs.len() as u64).saturating_mul(16);
+    posting_bytes
+        .saturating_add(token_bytes)
+        .saturating_add(doc_bytes)
+}
+
 fn estimated_merge_working_set_bytes(stored_bytes: u64) -> u64 {
     estimated_decoded_bytes(stored_bytes).saturating_mul(MERGE_WORKING_SET_NUM)
         / MERGE_WORKING_SET_DEN
@@ -2643,12 +3310,7 @@ fn consolidation_limits(memory_limit_bytes: u64, total_budget_bytes: u64) -> (u6
 }
 
 fn finalize_budget_bytes(params: &InvertedIndexParams, memory_limit_bytes: u64) -> u64 {
-    params
-        .memory_limit_mb
-        .map(|mb| mb << 20)
-        .unwrap_or_else(|| {
-            memory_limit_bytes.saturating_mul(MERGE_WORKING_SET_NUM / MERGE_WORKING_SET_DEN + 1)
-        })
+    resolve_finalize_budget_bytes(params, memory_limit_bytes)
 }
 /// Share of the memory budget copies may hold at once, leaving the rest for
 /// merge groups so neither starves the other.
@@ -2883,10 +3545,8 @@ pub async fn merge_index_files(
 /// Finalize a staged build in place: copy or merge every staged partition
 /// into the index directory, publish the root metadata, then clear staging.
 ///
-/// Returns the final index files. When the root metadata already exists the
-/// staged files are left alone except for a best-effort cleanup, and the
-/// listed final files are returned, so a retry after a lost reply still gets
-/// the real file list.
+/// Returns the final index files. A build receipt binds those files after
+/// the root write. A retry checks the receipt before cleaning up staging.
 pub async fn merge_index_files_with_options(
     object_store: &ObjectStore,
     index_dir: &Path,
@@ -2894,18 +3554,7 @@ pub async fn merge_index_files_with_options(
     options: FinalizeOptions,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<Vec<IndexFile>> {
-    let index_files = list_index_files(object_store, index_dir).await?;
-    let metadata_path = index_dir.clone().join(METADATA_FILE);
-    if object_store.exists(&metadata_path).await? {
-        let (staged, finalized): (Vec<_>, Vec<_>) = index_files
-            .into_iter()
-            .partition(|file| is_staged_path(&file.path));
-        let staged: Vec<String> = staged.into_iter().map(|file| file.path).collect();
-        delete_index_files_best_effort(&store, staged).await;
-        return Ok(finalized);
-    }
-
-    finalize_staged_partitions(object_store, store, None, &index_files, options, progress).await
+    staged_coverage::finalize_in_place(object_store, index_dir, store, options, progress).await
 }
 
 /// Finalize the partitions in `source` into a fresh, exclusively owned destination.
@@ -2953,6 +3602,9 @@ async fn list_index_files(object_store: &ObjectStore, index_dir: &Path) -> Resul
                     .strip_prefix(index_dir)
                     .map(|s| s.trim_start_matches('/').to_string())
                     .unwrap_or_else(|| meta.location.filename().unwrap_or("").to_string());
+                if staged_coverage::is_coordination_file(&relative_path) {
+                    continue;
+                }
                 index_files.push(IndexFile {
                     path: relative_path,
                     size_bytes: meta.size,
@@ -3011,7 +3663,7 @@ async fn read_staged_metadata(
     let mut partition_ids = Vec::new();
     let mut params = None;
     let mut token_set_format = None;
-    let mut format_version = None;
+    let mut posting_format = None;
     let mut deleted_fragments = RoaringBitmap::new();
     progress
         .stage_start(
@@ -3057,8 +3709,14 @@ async fn read_staged_metadata(
         {
             token_set_format = Some(TokenSetFormat::from_str(name)?);
         }
-        if format_version.is_none() {
-            format_version = Some(parse_format_version_from_metadata(metadata)?);
+        let version = parse_format_version_from_metadata(metadata)?;
+        let block_size = parse_posting_block_size(metadata)?;
+        let (expected_version, expected_block_size) =
+            *posting_format.get_or_insert((version, block_size));
+        if version != expected_version || block_size != expected_block_size {
+            return Err(Error::index(format!(
+                "inconsistent staged FTS posting format in {file_name}: found {version:?} with block size {block_size}, expected {expected_version:?} with block size {expected_block_size}"
+            )));
         }
 
         if reader.num_rows() > 0 {
@@ -3084,7 +3742,8 @@ async fn read_staged_metadata(
         partition_ids,
         params: params.unwrap_or_default(),
         token_set_format: token_set_format.unwrap_or(TokenSetFormat::Arrow),
-        format_version: format_version.unwrap_or(InvertedListFormatVersion::V1),
+        format_version: posting_format
+            .map_or(InvertedListFormatVersion::V1, |(version, _)| version),
         deleted_fragments,
     })
 }
@@ -3148,10 +3807,18 @@ async fn finalize_staged_partitions(
     )?;
 
     let num_workers = resolve_num_workers(&staged.params);
-    let memory_limit_bytes = resolve_worker_memory_limit_bytes(&staged.params, num_workers);
+    let policy = resolve_build_memory_policy(&staged.params, num_workers);
+    let memory_limit_bytes = policy.worker_memory_limit_bytes;
     let total_budget_bytes = finalize_budget_bytes(&staged.params, memory_limit_bytes);
+    let dest_bounded = bounded_write_store(dest.as_ref(), policy.write_buffer_bytes)?;
     let (candidate_max_stored_bytes, group_max_decoded_bytes) =
         consolidation_limits(memory_limit_bytes, total_budget_bytes);
+    let consolidate_memory_limit_bytes =
+        if policy.constrained_cgroup_limit.is_some() && staged.params.memory_limit_mb.is_none() {
+            group_max_decoded_bytes
+        } else {
+            memory_limit_bytes
+        };
     let plan = plan_finalize(
         partitions.clone(),
         if options.consolidate_small_partitions {
@@ -3171,6 +3838,19 @@ async fn finalize_staged_partitions(
     let per_copy_bytes = object_store.max_iop_size().saturating_mul(2)
         + object_store.upload_memory_bound_bytes(max_copied_file_bytes);
     let budget = Arc::new(FinalizeBudget::new(total_budget_bytes, per_copy_bytes));
+    let copy_concurrency = if policy.write_options.sequential_writes {
+        1
+    } else {
+        budget.copy_slots.available_permits().max(1)
+    };
+    // Cap spawned merge tasks by compute parallelism rather than group count so
+    // wide staged builds keep O(1) live tasks while preserving parallel decode
+    // and overlapping copies on large hosts.
+    let merge_concurrency = if policy.write_options.sequential_writes {
+        1
+    } else {
+        get_num_compute_intensive_cpus().max(1)
+    };
     tracing::info!(
         staged_partitions = partitions.len(),
         copies = plan.copies.len(),
@@ -3178,7 +3858,8 @@ async fn finalize_staged_partitions(
         memory_limit_bytes,
         total_budget_bytes,
         per_copy_bytes,
-        copy_slots = budget.copy_slots.available_permits(),
+        copy_slots = copy_concurrency,
+        merge_slots = merge_concurrency,
         "FTS finalize plan"
     );
 
@@ -3191,78 +3872,139 @@ async fn finalize_staged_partitions(
         .stage_start("remap_partition_files", Some(total_files), "files")
         .await?;
 
-    // Every copy and merge group is its own task: decoding a partition is
-    // CPU work inline in the task, so polling them all from one future would
-    // run the groups one after another and stall the copies meanwhile.
+    // Every copy and merge group runs on its own spawned task, refilled from
+    // pending queues as tasks complete so active task count stays O(1) in
+    // partition count while copies and CPU-bound merge decodes still overlap.
     let file_progress = Arc::new(FileProgress {
         completed: tokio::sync::Mutex::new(0),
         progress: progress.clone(),
     });
+    #[cfg(test)]
+    let task_observer = FINALIZE_TASK_OBSERVER.try_with(Arc::clone).ok();
+    enum FinalizeTaskKind {
+        Copy,
+        Merge,
+    }
+    type FinalizeTaskResult = Result<(FinalizeTaskKind, Vec<u64>, Vec<IndexFile>)>;
+    let mut pending_copies = plan.copies.into_iter();
+    let mut pending_groups = plan.groups.into_iter();
+    let mut active_copies = 0usize;
+    let mut active_merges = 0usize;
     let mut tasks = JoinSet::new();
-    for &(old_id, new_id) in &plan.copies {
-        let source = source.clone();
-        let dest = dest.clone();
-        let budget = budget.clone();
-        let file_progress = file_progress.clone();
-        tasks.spawn(capture_compute_concurrency(async move {
-            let _slot = budget.copy_slot().await?;
-            let _lease = budget.reserve(budget.per_copy_bytes).await?;
-            let mut files = Vec::with_capacity(PARTITION_FILE_SUFFIXES.len());
-            for suffix in PARTITION_FILE_SUFFIXES {
-                let staged_path = staged_partition_file_path(old_id, suffix);
-                let final_path = partition_file_path(new_id, suffix);
-                files.push(
-                    source
-                        .copy_index_file_to_with_observer(
-                            &staged_path,
-                            &final_path,
-                            dest.as_ref(),
-                            file_progress.progress.copy_observer(),
-                        )
-                        .await?,
-                );
-                file_progress.advance(1).await?;
-            }
-            Result::Ok((vec![new_id], files))
-        }));
-    }
-    // Decoding each merge group consumes CPU inline. Limit that stage without
-    // reducing the independent file-copy concurrency controlled by the I/O budget.
-    let merge_slots = Arc::new(tokio::sync::Semaphore::new(limit_compute_concurrency(
-        plan.groups.len().max(1),
-    )));
-    for group in plan.groups {
-        let source = source.clone();
-        let dest = dest.clone();
-        let budget = budget.clone();
-        let file_progress = file_progress.clone();
-        let token_set_format = staged.token_set_format;
-        let merge_slots = merge_slots.clone();
-        tasks.spawn(capture_compute_concurrency(async move {
-            let _slot = merge_slots.acquire().await.map_err(|error| {
-                Error::internal(format!("Failed to acquire FTS merge group slot: {error}"))
-            })?;
-            consolidate_group(
-                dest,
-                group,
-                &budget,
-                memory_limit_bytes,
-                token_set_format,
-                &file_progress,
-                ConsolidationSource::Stored(&source, PartitionWriteTarget::Staged),
-            )
-            .await
-        }));
-    }
+
+    let spawn_ready = |tasks: &mut JoinSet<FinalizeTaskResult>,
+                       pending_copies: &mut std::vec::IntoIter<(u64, u64)>,
+                       pending_groups: &mut std::vec::IntoIter<ConsolidationGroup>,
+                       active_copies: &mut usize,
+                       active_merges: &mut usize| {
+        while *active_copies < copy_concurrency {
+            let Some((old_id, new_id)) = pending_copies.next() else {
+                break;
+            };
+            let source = source.clone();
+            let dest = dest_bounded.clone();
+            let budget = budget.clone();
+            let file_progress = file_progress.clone();
+            #[cfg(test)]
+            let task_observer = task_observer.clone();
+            *active_copies += 1;
+            tasks.spawn(capture_compute_concurrency(async move {
+                #[cfg(test)]
+                let _obs = task_observer.as_ref().map(|obs| obs.enter_copy());
+                let _slot = budget.copy_slot().await?;
+                let _lease = budget.reserve(budget.per_copy_bytes).await?;
+                let mut files = Vec::with_capacity(PARTITION_FILE_SUFFIXES.len());
+                for suffix in PARTITION_FILE_SUFFIXES {
+                    let staged_path = staged_partition_file_path(old_id, suffix);
+                    let final_path = partition_file_path(new_id, suffix);
+                    files.push(
+                        source
+                            .copy_index_file_to_with_observer(
+                                &staged_path,
+                                &final_path,
+                                dest.as_ref(),
+                                file_progress.progress.copy_observer(),
+                            )
+                            .await?,
+                    );
+                    file_progress.advance(1).await?;
+                }
+                Result::Ok((FinalizeTaskKind::Copy, vec![new_id], files))
+            }));
+        }
+        while *active_merges < merge_concurrency {
+            let Some(group) = pending_groups.next() else {
+                break;
+            };
+            let source = source.clone();
+            let dest = dest_bounded.clone();
+            let budget = budget.clone();
+            let file_progress = file_progress.clone();
+            let token_set_format = staged.token_set_format;
+            let format_version = staged.format_version;
+            let write_options = policy.write_options;
+            #[cfg(test)]
+            let task_observer = task_observer.clone();
+            *active_merges += 1;
+            tasks.spawn(capture_compute_concurrency(async move {
+                #[cfg(test)]
+                let _obs = task_observer.as_ref().map(|obs| obs.enter_merge());
+                let (ids, files) = consolidate_group(
+                    dest,
+                    group,
+                    &budget,
+                    consolidate_memory_limit_bytes,
+                    token_set_format,
+                    format_version,
+                    write_options,
+                    &file_progress,
+                    ConsolidationSource::Stored(&source, PartitionWriteTarget::Staged),
+                )
+                .await?;
+                Result::Ok((FinalizeTaskKind::Merge, ids, files))
+            }));
+        }
+    };
+
+    spawn_ready(
+        &mut tasks,
+        &mut pending_copies,
+        &mut pending_groups,
+        &mut active_copies,
+        &mut active_merges,
+    );
 
     let mut final_ids = Vec::new();
     let mut files = Vec::new();
+    let mut first_error = None;
     while let Some(joined) = tasks.join_next().await {
-        let (ids, partition_files) = joined.map_err(|error| {
+        match joined.map_err(|error| {
             Error::internal(format!("FTS finalize task failed to complete: {error}"))
-        })??;
-        final_ids.extend(ids);
-        files.extend(partition_files);
+        }) {
+            Ok(Ok((kind, ids, partition_files))) => {
+                match kind {
+                    FinalizeTaskKind::Copy => active_copies -= 1,
+                    FinalizeTaskKind::Merge => active_merges -= 1,
+                }
+                if first_error.is_none() {
+                    final_ids.extend(ids);
+                    files.extend(partition_files);
+                    spawn_ready(
+                        &mut tasks,
+                        &mut pending_copies,
+                        &mut pending_groups,
+                        &mut active_copies,
+                        &mut active_merges,
+                    );
+                }
+            }
+            Ok(Err(error)) | Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     final_ids.sort_unstable();
     progress.stage_complete("remap_partition_files").await?;
@@ -3285,16 +4027,6 @@ async fn finalize_staged_partitions(
     progress.stage_progress("write_merged_metadata", 1).await?;
     progress.stage_complete("write_merged_metadata").await?;
 
-    if destination.is_none() {
-        let mut staged_paths = part_metadata_files;
-        for partition in &partitions {
-            for suffix in PARTITION_FILE_SUFFIXES {
-                staged_paths.push(staged_partition_file_path(partition.old_id, suffix));
-            }
-        }
-        delete_index_files_best_effort(&source, staged_paths).await;
-    }
-
     Ok(files)
 }
 
@@ -3310,12 +4042,15 @@ enum ConsolidationSource<'a> {
 /// the final layout under the group's reserved ids. The decoded memory guard
 /// is the build's own: a merge that would reach the worker limit is written
 /// out first, so a group may produce more than one partition.
+#[allow(clippy::too_many_arguments)]
 async fn consolidate_group(
     store: Arc<dyn IndexStore>,
     group: ConsolidationGroup,
     budget: &FinalizeBudget,
     memory_limit_bytes: u64,
     token_set_format: TokenSetFormat,
+    format_version: InvertedListFormatVersion,
+    write_options: PartitionWriteOptions,
     file_progress: &FileProgress,
     source: ConsolidationSource<'_>,
 ) -> Result<(Vec<u64>, Vec<IndexFile>)> {
@@ -3330,7 +4065,35 @@ async fn consolidate_group(
     let mut written_ids = Vec::new();
     let mut files = Vec::new();
     let mut accumulated: Option<InnerBuilder> = None;
+    let mut observed_decoded_per_stored_num = DECODED_PER_STORED_NUM;
+    let max_observed_decoded_per_stored_num = 64 * DECODED_PER_STORED_DEN;
     for member in &group.members {
+        let projected_decoded_bytes = member
+            .stored_bytes
+            .saturating_mul(observed_decoded_per_stored_num)
+            / DECODED_PER_STORED_DEN;
+        if let Some(previous) = accumulated.as_ref()
+            && previous
+                .memory_size()
+                .saturating_add(projected_decoded_bytes)
+                >= memory_limit_bytes
+        {
+            let mut previous = accumulated.take().expect("checked Some above");
+            let id = reserved_ids.next().ok_or_else(|| {
+                Error::internal("consolidation group ran out of reserved ids".to_owned())
+            })?;
+            previous.set_id(id);
+            files.extend(
+                previous
+                    .write_to_with_options(
+                        store.as_ref(),
+                        PartitionWriteTarget::Final,
+                        write_options,
+                    )
+                    .await?,
+            );
+            written_ids.push(id);
+        }
         let (source_store, source_target) = match &source {
             ConsolidationSource::Stored(source, target) => (*source, *target),
             ConsolidationSource::Incremental {
@@ -3356,11 +4119,20 @@ async fn consolidate_group(
             token_set_format,
         )
         .await?;
-        let builder = partition.into_builder().await?;
+        let builder = partition.into_builder_for_format(format_version).await?;
+        let decoded_bytes = builder.memory_size();
+        if member.stored_bytes > 0 && !builder.is_empty() {
+            let actual_ratio_num = decoded_bytes
+                .saturating_mul(DECODED_PER_STORED_DEN)
+                .div_ceil(member.stored_bytes);
+            observed_decoded_per_stored_num = observed_decoded_per_stored_num
+                .max(actual_ratio_num)
+                .min(max_observed_decoded_per_stored_num);
+        }
         tracing::info!(
             partition = member.old_id,
             stored_bytes = member.stored_bytes,
-            decoded_bytes = builder.memory_size(),
+            decoded_bytes,
             num_docs = builder.docs.len(),
             "FTS finalize decoded a partition for consolidation"
         );
@@ -3375,7 +4147,7 @@ async fn consolidate_group(
             .as_ref()
             .map(|accumulated| accumulated.memory_size())
             .unwrap_or(0)
-            .saturating_add(builder.memory_size());
+            .saturating_add(decoded_bytes);
         lease.grow_to(held.saturating_mul(MERGE_WORKING_SET_NUM) / MERGE_WORKING_SET_DEN);
         accumulated = Some(match accumulated.take() {
             Some(mut previous) => {
@@ -3389,11 +4161,18 @@ async fn consolidate_group(
                     previous.set_id(id);
                     files.extend(
                         previous
-                            .write_to(store.as_ref(), PartitionWriteTarget::Final)
+                            .write_to_with_options(
+                                store.as_ref(),
+                                PartitionWriteTarget::Final,
+                                write_options,
+                            )
                             .await?,
                     );
                     written_ids.push(id);
                     builder
+                } else if write_options.sequential_writes {
+                    previous.merge_from(builder)?;
+                    previous
                 } else {
                     spawn_cpu(move || {
                         previous.merge_from(builder)?;
@@ -3404,6 +4183,25 @@ async fn consolidate_group(
             }
             None => builder,
         });
+        if let Some(current) = accumulated.as_ref()
+            && current.memory_size() >= memory_limit_bytes
+        {
+            let mut current = accumulated.take().expect("checked Some above");
+            let id = reserved_ids.next().ok_or_else(|| {
+                Error::internal("consolidation group ran out of reserved ids".to_owned())
+            })?;
+            current.set_id(id);
+            files.extend(
+                current
+                    .write_to_with_options(
+                        store.as_ref(),
+                        PartitionWriteTarget::Final,
+                        write_options,
+                    )
+                    .await?,
+            );
+            written_ids.push(id);
+        }
     }
     if let Some(mut builder) = accumulated {
         let id = reserved_ids.next().ok_or_else(|| {
@@ -3412,7 +4210,7 @@ async fn consolidate_group(
         builder.set_id(id);
         files.extend(
             builder
-                .write_to(store.as_ref(), PartitionWriteTarget::Final)
+                .write_to_with_options(store.as_ref(), PartitionWriteTarget::Final, write_options)
                 .await?,
         );
         written_ids.push(id);
@@ -3438,9 +4236,9 @@ async fn delete_index_files_best_effort(store: &Arc<dyn IndexStore>, paths: Vec<
 /// Convert input stream into a stream of documents.
 ///
 /// The input stream must be one of:
-/// 1. Document in Utf8 or LargeUtf8 format.
-/// 2. Document in List(Utf8) or List(LargeUtf8) format.
-/// 3. Json document, as Lance JSONB or Arrow JSON text.
+/// 1. Document in Utf8, LargeUtf8, or Utf8View format.
+/// 2. Document in a List or LargeList of those string types.
+/// 3. JSON document, as Lance JSONB or Arrow JSON text.
 pub fn document_input(
     input: SendableRecordBatchStream,
     column: &str,
@@ -3456,14 +4254,16 @@ pub fn document_input(
     match field.data_type() {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(input),
         DataType::List(field) | DataType::LargeList(field)
-            if matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) =>
+            if matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) =>
         {
             Ok(input)
         }
         _ => Err(Error::invalid_input_source(
             format!(
-                "column {} has type {}, is not utf8, large utf8 type/list, or large binary",
-                column,
+                "column {column} has type {}, expected Utf8, LargeUtf8, Utf8View, a list of these string types, or JSON",
                 field.data_type()
             )
             .into(),
@@ -3486,7 +4286,6 @@ mod tests {
     use bytes::Bytes;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream::{self, BoxStream};
-    use lance_core::ROW_ID;
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempDir;
     use lance_core::utils::tokio::with_compute_concurrency;
@@ -3507,7 +4306,7 @@ mod tests {
     fn make_doc_batch(doc: &str, row_id: u64) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some(doc)]));
         let row_ids = Arc::new(UInt64Array::from(vec![row_id]));
@@ -3517,7 +4316,7 @@ mod tests {
     fn make_doc_batch_from_docs(docs: Vec<Option<&str>>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let num_rows = docs.len();
         let docs = Arc::new(StringArray::from(docs));
@@ -3998,6 +4797,7 @@ mod tests {
         Batch,
         Finish,
         Pause,
+        PauseAndFailSibling,
     }
 
     #[derive(Debug)]
@@ -4005,6 +4805,7 @@ mod tests {
         suffix: &'static str,
         failure: PipelineWriteFailure,
         started: Notify,
+        sibling_failed: Notify,
         release: Notify,
         writers: AtomicUsize,
         metadata_opens: AtomicUsize,
@@ -4018,6 +4819,7 @@ mod tests {
                 suffix,
                 failure,
                 started: Notify::new(),
+                sibling_failed: Notify::new(),
                 release: Notify::new(),
                 writers: AtomicUsize::new(0),
                 metadata_opens: AtomicUsize::new(0),
@@ -4046,7 +4848,7 @@ mod tests {
                     PipelineWriteFailure::Batch => {
                         return Err(Error::io("injected pipeline batch failure"));
                     }
-                    PipelineWriteFailure::Pause
+                    PipelineWriteFailure::Pause | PipelineWriteFailure::PauseAndFailSibling
                         if !fault.is_paused.swap(true, Ordering::SeqCst) =>
                     {
                         *fault.paused_path.lock().unwrap() = Some(self.path.clone());
@@ -4113,6 +4915,13 @@ mod tests {
             _schema: Arc<Schema>,
         ) -> Result<Box<dyn IndexWriter>> {
             if let Some(fault) = &self.fault {
+                if name.ends_with(TOKENS_FILE)
+                    && fault.failure == PipelineWriteFailure::PauseAndFailSibling
+                {
+                    fault.started.notified().await;
+                    fault.sibling_failed.notify_one();
+                    return Err(Error::io("injected sibling write failure"));
+                }
                 if name == METADATA_FILE {
                     fault.metadata_opens.fetch_add(1, Ordering::SeqCst);
                 }
@@ -4839,8 +5648,11 @@ mod tests {
                 fragment_mask: None,
                 token_set_format,
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: params.block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -4864,8 +5676,11 @@ mod tests {
                 fragment_mask: None,
                 token_set_format,
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: params.block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -4970,7 +5785,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some("hello again")]));
         let row_ids = Arc::new(UInt64Array::from(vec![101u64]));
@@ -5063,7 +5878,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some("hello hello world")]));
         let row_ids = Arc::new(UInt64Array::from(vec![0u64]));
@@ -5212,7 +6027,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
             Field::new(doc_index_storage_column(0), DataType::UInt32, false),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batch = RecordBatch::try_new(
             schema,
@@ -5265,8 +6080,11 @@ mod tests {
                 fragment_mask: None,
                 token_set_format: TokenSetFormat::default(),
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5362,6 +6180,35 @@ mod tests {
         release_first_callback: Arc<Notify>,
         update_returned: Arc<AtomicBool>,
         callback_after_return: Arc<Notify>,
+    }
+
+    #[derive(Debug)]
+    struct PanickingProgress {
+        calls: AtomicUsize,
+        wait_for_sibling: bool,
+        sibling_started: Notify,
+    }
+
+    #[async_trait]
+    impl IndexBuildProgress for PanickingProgress {
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.wait_for_sibling {
+                    self.sibling_started.notified().await;
+                }
+                panic!("injected worker panic");
+            }
+            self.sibling_started.notify_one();
+            futures::future::pending().await
+        }
+
+        async fn stage_complete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -5662,8 +6509,11 @@ mod tests {
                 fragment_mask: None,
                 token_set_format: TokenSetFormat::default(),
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5695,8 +6545,11 @@ mod tests {
                 fragment_mask: None,
                 token_set_format: TokenSetFormat::default(),
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5735,8 +6588,11 @@ mod tests {
                 fragment_mask: None,
                 token_set_format: TokenSetFormat::default(),
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5959,6 +6815,48 @@ mod tests {
         })
         .await
         .expect("cancelled supervisor must release all worker/progress owners");
+        assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
+        assert_eq!(fault.metadata_opens.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_build_drains_sibling_write() -> Result<()> {
+        let fault = Arc::new(PipelineWriteFault::new(
+            INVERT_LIST_FILE,
+            PipelineWriteFailure::PauseAndFailSibling,
+        ));
+        let store = CountingStore {
+            fault: Some(fault.clone()),
+            ..Default::default()
+        };
+        let batch = make_doc_batch_from_docs(vec![Some("alpha beta"), None]);
+        let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+        let mut builder = InvertedIndexBuilder::new(consolidation_params().num_workers(1))
+            .with_format_version(InvertedListFormatVersion::V3);
+        let mut build = Box::pin(builder.update_index_with_pipeline(
+            document_input(Box::pin(input), "doc")?,
+            &store,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::select! {
+                result = &mut build => panic!("build returned before the sibling write drained: {result:?}"),
+                _ = fault.sibling_failed.notified() => {}
+            }
+        }).await.expect("a sibling write should fail while the posting write is paused");
+        assert!(fault.is_paused.load(Ordering::SeqCst));
+        assert!(futures::poll!(&mut build).is_pending());
+        fault.release.notify_one();
+        let error = tokio::time::timeout(Duration::from_millis(500), build)
+            .await
+            .expect("build should finish after its last write")
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected sibling write failure"),
+            "{error}"
+        );
         assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
         assert_eq!(fault.metadata_opens.load(Ordering::SeqCst), 0);
         Ok(())
@@ -6253,7 +7151,7 @@ mod tests {
             }));
             batches.push(arrow_array::record_batch!(
                 ("doc", Utf8, docs),
-                (ROW_ID, UInt64, rows)
+                (ROW_ADDR, UInt64, rows)
             )?);
         }
         let reference_dir = TempDir::default();
@@ -6528,7 +7426,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batches = (0..NUM_DOCS / DOCS_PER_BATCH)
             .map(|batch_idx| {
@@ -6870,6 +7768,41 @@ mod tests {
         );
     }
 
+    // Backtrace formatting during the injected panic must not consume the deadlock timeout.
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_build_stops_callbacks_after_worker_panic() -> Result<()> {
+        let store = CountingStore::new();
+        let batch = make_doc_batch("hello world", 0);
+        let input = RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([Ok(batch.clone()), Ok(batch)]),
+        );
+        let params = consolidation_params().num_workers(2);
+        let progress = Arc::new(PanickingProgress {
+            calls: AtomicUsize::new(0),
+            wait_for_sibling: resolve_num_workers(&params) > 1,
+            sibling_started: Notify::new(),
+        });
+        let mut builder = InvertedIndexBuilder::new(params).with_progress(progress);
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
+            builder.update_index_with_pipeline(
+                document_input(Box::pin(input), "doc")?,
+                &store,
+                None,
+            ),
+        )
+        .await
+        .expect("a worker panic must stop pending progress callbacks")
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected worker panic"),
+            "{error}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_new_index_has_empty_deleted_fragments() {
         let index_dir = TempDir::default();
@@ -6953,6 +7886,88 @@ mod tests {
             &initial_deleted,
             "remap should preserve deleted fragments"
         );
+    }
+
+    #[tokio::test]
+    async fn test_remap_copies_only_partitions_without_deletions() -> Result<()> {
+        let objects = Arc::new(ObjectStore::memory());
+        let source = Arc::new(NoRenameStore::new(Arc::new(LanceIndexStore::new(
+            objects.clone(),
+            Path::from("source"),
+            Arc::new(LanceCache::no_cache()),
+        ))));
+        let destination = Arc::new(LanceIndexStore::new(
+            objects,
+            Path::from("destination"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let params = InvertedIndexParams::default().block_size(256)?;
+        let format = params.resolved_format_version();
+        let block_size = params.posting_block_size();
+        let partitions: &[(u64, &[(u64, &str)])] = &[
+            (0, &[(10, "first"), (11, "second"), (12, "unchanged")]),
+            (1, &[(20, "deleted"), (21, "survivor")]),
+            (2, &[(30, "emptied")]),
+        ];
+        for &(id, rows) in partitions {
+            let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+                id,
+                false,
+                TokenSetFormat::Fst,
+                format,
+                block_size,
+            );
+            for &(row, token) in rows {
+                let doc_id = partition.docs.append(row, 1);
+                partition.tokens.get_or_add(token);
+                let mut posting = PostingListBuilder::new_with_block_size(false, block_size);
+                posting.add(doc_id, PositionRecorder::Count(1));
+                partition.posting_lists.push(posting);
+            }
+            partition.write(source.as_ref()).await?;
+        }
+        InvertedIndexBuilder::new(params)
+            .write_metadata(source.as_ref(), &[0, 1, 2])
+            .await?;
+        let index = InvertedIndex::load(source.clone(), None, &LanceCache::no_cache()).await?;
+        let mapping = RowAddrRemap::direct(
+            [
+                (10, Some(50)),
+                (11, Some(40)),
+                (20, None),
+                (21, Some(41)),
+                (30, None),
+            ]
+            .into(),
+        );
+        index.remap(&mapping, destination.as_ref()).await?;
+
+        assert_eq!(
+            source.copy_count.load(Ordering::SeqCst),
+            2,
+            "only the unchanged postings and tokens should be copied"
+        );
+        let remapped = InvertedIndex::load(destination, None, &LanceCache::no_cache()).await?;
+        for (token, expected_row) in [
+            ("first", Some(50)),
+            ("second", Some(40)),
+            ("unchanged", Some(12)),
+            ("deleted", None),
+            ("survivor", Some(41)),
+            ("emptied", None),
+        ] {
+            let rows = consolidation_search(&remapped, &[token], Operator::Or, false)
+                .await
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                expected_row.into_iter().collect::<Vec<_>>(),
+                "{token}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -7442,7 +8457,7 @@ mod tests {
     fn consolidation_corpus(fragments: u32, docs_per_fragment: usize) -> Vec<(u64, RecordBatch)> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         (0..fragments)
             .map(|fragment| {
@@ -7557,7 +8572,7 @@ mod tests {
             let batch = arrow_array::record_batch!(
                 ("doc", Utf8, [text]),
                 (
-                    "_rowid",
+                    "_rowaddr",
                     UInt64,
                     [u64::from(RowAddress::new_from_parts(step, 0))]
                 )
@@ -7627,6 +8642,14 @@ mod tests {
                 );
             }
             assert_eq!(index.partition_count(), 1, "after append {step}");
+            let posting = store
+                .open_index_file(&posting_file_path(index.partitions[0].id()))
+                .await?;
+            assert_eq!(
+                posting.schema().metadata.get(FTS_FORMAT_VERSION_KEY),
+                Some(&format_version.index_version().to_string())
+            );
+
             let expected_ids = (0..=step)
                 .filter(|row| ![2, 4].contains(row))
                 .map(|row| u64::from(RowAddress::new_from_parts(row, 0)))
@@ -7967,6 +8990,65 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case::different_codecs(FinalizeOptions::default(), InvertedListFormatVersion::V1, 128)]
+    #[case::copy_only(FinalizeOptions::copy_only(), InvertedListFormatVersion::V1, 128)]
+    #[case::different_markers(FinalizeOptions::copy_only(), InvertedListFormatVersion::V2, 128)]
+    #[case::different_blocks(FinalizeOptions::copy_only(), InvertedListFormatVersion::V3, 256)]
+    #[tokio::test]
+    async fn test_staged_finalize_rejects_mixed_posting_formats(
+        #[case] options: FinalizeOptions,
+        #[case] worker_version: InvertedListFormatVersion,
+        #[case] worker_block_size: usize,
+    ) -> Result<()> {
+        let root = TempDir::default();
+        let object_store = Arc::new(ObjectStore::local());
+        let store = Arc::new(LanceIndexStore::new(
+            object_store.clone(),
+            root.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        for (fragment, version, block_size) in [
+            (0, InvertedListFormatVersion::V3, 128),
+            (1, worker_version, worker_block_size),
+        ] {
+            let fragment_mask = u64::from(RowAddress::new_from_parts(fragment, 0));
+            let batch = make_doc_batch("hello", fragment_mask);
+            let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+            InvertedIndexBuilder::new_with_fragment_mask(
+                consolidation_params()
+                    .with_position(false)
+                    .num_workers(1)
+                    .block_size(block_size)?
+                    .format_version(version),
+                Some(fragment_mask),
+            )
+            .update(Box::pin(input), store.as_ref(), None)
+            .await?;
+        }
+        let err = merge_index_files_with_options(
+            object_store.as_ref(),
+            &root.obj_path(),
+            store,
+            options,
+            noop_progress(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Index { .. }), "{err}");
+        assert!(
+            err.to_string()
+                .contains("inconsistent staged FTS posting format"),
+            "{err}"
+        );
+        assert!(
+            !object_store
+                .exists(&root.obj_path().join(METADATA_FILE))
+                .await?
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_consolidate_group_splits_on_decoded_memory_guard() -> Result<()> {
         let corpus = consolidation_corpus(3, 5);
@@ -8007,6 +9089,8 @@ mod tests {
             &budget,
             1,
             staged.token_set_format,
+            staged.format_version,
+            PartitionWriteOptions::default(),
             &file_progress,
             ConsolidationSource::Stored(&store_dyn, PartitionWriteTarget::Staged),
         )

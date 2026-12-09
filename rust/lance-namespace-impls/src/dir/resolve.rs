@@ -274,6 +274,18 @@ impl DirectoryNamespace {
             .into());
         }
 
+        // `table_full_uri` appends the raw name to the root URI, where these
+        // characters would end the path or decode into a different one.
+        manifest::root_table_dir_name(&id[0])?;
+        if id[0].contains(['?', '#', '%']) {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "A directory-listed table name must not contain '?', '#' or '%', got {:?}",
+                    id[0]
+                ),
+            }
+            .into());
+        }
         Ok(id[0].clone())
     }
 
@@ -313,12 +325,12 @@ impl DirectoryNamespace {
         table_uri: &str,
     ) -> lance_core::Error {
         match err {
-            lance_core::Error::RefNotFound { .. } => NamespaceError::TableTagNotFound {
-                message: format!("tag '{}' for table at '{}'", tag, table_uri),
+            lance_core::Error::RefNotFound { message } => NamespaceError::TableTagNotFound {
+                message: format!("{message} for table at '{table_uri}'"),
             }
             .into(),
-            lance_core::Error::RefConflict { .. } => NamespaceError::TableTagAlreadyExists {
-                message: format!("tag '{}' for table at '{}'", tag, table_uri),
+            lance_core::Error::RefConflict { message } => NamespaceError::ConcurrentModification {
+                message: format!("{message} for table at '{table_uri}'"),
             }
             .into(),
             lance_core::Error::InvalidRef { message } => NamespaceError::InvalidInput {
