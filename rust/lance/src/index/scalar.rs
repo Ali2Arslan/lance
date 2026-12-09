@@ -908,7 +908,7 @@ impl KeyColumnsTraining {
             })
             .collect::<Result<Vec<_>>>()?;
         let (plugin, trainer) = scalar_trainer(params)?;
-        let request = trainer
+        let mut request = trainer
             .new_training_request_for_fields(params.params.as_deref().unwrap_or("{}"), &fields)
             .map_err(|error| match error {
                 Error::InvalidInput { source, .. } => {
@@ -916,6 +916,7 @@ impl KeyColumnsTraining {
                 }
                 error => error,
             })?;
+        request.set_stable_row_ids(dataset.manifest.uses_stable_row_ids());
         Ok(Self {
             plugin,
             trainer,
@@ -3758,6 +3759,10 @@ mod tests {
         /// key order.
         #[prost(bool, repeated, tag = "2")]
         nullable: Vec<bool>,
+        /// What Lance told the training request about stable row ids. Unset
+        /// if Lance told it nothing.
+        #[prost(bool, optional, tag = "3")]
+        uses_stable_row_ids: Option<bool>,
     }
 
     impl Name for KeyColumnsTestIndexDetails {
@@ -3765,7 +3770,14 @@ mod tests {
         const PACKAGE: &'static str = "lance.test";
     }
 
-    struct KeyColumnsTestRequest(TrainingCriteria, TrainingInputLayout, Vec<bool>);
+    struct KeyColumnsTestRequest {
+        criteria: TrainingCriteria,
+        layout: TrainingInputLayout,
+        /// Whether each key field was declared nullable, in key order.
+        nullable: Vec<bool>,
+        /// What `set_stable_row_ids` was called with, if it was called.
+        uses_stable_row_ids: Option<bool>,
+    }
 
     impl TrainingRequest for KeyColumnsTestRequest {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -3773,11 +3785,15 @@ mod tests {
         }
 
         fn criteria(&self) -> &TrainingCriteria {
-            &self.0
+            &self.criteria
         }
 
         fn input_layout(&self) -> TrainingInputLayout {
-            self.1
+            self.layout
+        }
+
+        fn set_stable_row_ids(&mut self, stable_row_ids: bool) {
+            self.uses_stable_row_ids = Some(stable_row_ids);
         }
     }
 
@@ -3788,7 +3804,8 @@ mod tests {
     /// It asks for row addresses, or for row ids with the params
     /// `{"row_ids": true}`. The params `{"value_layout": true}` and
     /// `{"sort_by_value": true}` make it ask for training data Lance cannot
-    /// serve for key columns.
+    /// serve for key columns. It completes the stage `write_key_columns` once
+    /// its file is written, so a test can fail a build that has written.
     #[derive(Debug, Default)]
     pub(super) struct KeyColumnsTestPlugin;
 
@@ -3828,11 +3845,12 @@ mod tests {
             } else {
                 criteria.with_row_addr()
             };
-            Ok(Box::new(KeyColumnsTestRequest(
+            Ok(Box::new(KeyColumnsTestRequest {
                 criteria,
                 layout,
-                fields.iter().map(|field| field.is_nullable()).collect(),
-            )))
+                nullable: fields.iter().map(|field| field.is_nullable()).collect(),
+                uses_stable_row_ids: None,
+            }))
         }
 
         async fn train_index(
@@ -3841,14 +3859,12 @@ mod tests {
             index_store: &dyn IndexStore,
             request: Box<dyn TrainingRequest>,
             _fragment_ids: Option<Vec<u32>>,
-            _progress: Arc<dyn IndexBuildProgress>,
+            progress: Arc<dyn IndexBuildProgress>,
         ) -> Result<CreatedIndex> {
-            let nullable = request
+            let request = request
                 .as_any()
                 .downcast_ref::<KeyColumnsTestRequest>()
-                .expect("the request this plugin made")
-                .2
-                .clone();
+                .expect("the request this plugin made");
             let schema = data.schema();
             let columns = schema
                 .fields()
@@ -3880,13 +3896,16 @@ mod tests {
                 )?;
                 writer.write_record_batch(batch).await?;
             }
+            let file = writer.finish().await?;
+            progress.stage_complete("write_key_columns").await?;
             Ok(CreatedIndex {
                 index_details: prost_types::Any::from_msg(&KeyColumnsTestIndexDetails {
                     columns,
-                    nullable,
+                    nullable: request.nullable.clone(),
+                    uses_stable_row_ids: request.uses_stable_row_ids,
                 })?,
                 index_version: 0,
-                files: vec![writer.finish().await?],
+                files: vec![file],
             })
         }
     }
@@ -4135,5 +4154,39 @@ mod tests {
         let (details, reader) = received_training_data(&dataset, &index).await;
         assert_eq!(details.columns, ["b", "s.a", ROW_ADDR]);
         assert_eq!(reader.num_rows(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::row_addresses(false)]
+    #[case::stable_row_ids(true)]
+    #[tokio::test]
+    async fn key_columns_training_request_learns_whether_row_ids_are_stable(
+        #[case] uses_stable_row_ids: bool,
+    ) {
+        let mut dataset = lance_datagen::gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .col("b", array::step::<Int32Type>())
+            .into_ram_dataset_with_params(
+                FragmentCount::from(2),
+                FragmentRowCount::from(4),
+                Some(crate::dataset::WriteParams {
+                    max_rows_per_file: 4,
+                    enable_stable_row_ids: uses_stable_row_ids,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let index = dataset
+            .create_index_builder(
+                &["a", "b"],
+                IndexType::Scalar,
+                &ScalarIndexParams::new("keycolumnstest".to_string()),
+            )
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let (details, _) = received_training_data(&dataset, &index).await;
+        assert_eq!(details.uses_stable_row_ids, Some(uses_stable_row_ids));
     }
 }

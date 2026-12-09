@@ -28,7 +28,7 @@ use lance_index::scalar::{
     lance_format::LanceIndexStore,
     registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME},
 };
-use lance_index::{IndexType, metrics::NoOpMetricsCollector, scalar::btree::BTreeIndexPlugin};
+use lance_index::{metrics::NoOpMetricsCollector, scalar::btree::BTreeIndexPlugin};
 use lance_select::RowSetOps;
 #[cfg(target_os = "linux")]
 use lance_testing::pprof::{Output, PProfProfiler};

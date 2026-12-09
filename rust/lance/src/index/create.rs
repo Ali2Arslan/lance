@@ -279,7 +279,7 @@ impl<'a> CreateIndexBuilder<'a> {
             ));
         }
         let [column_input] = self.columns.as_slice() else {
-            return self.execute_uncommitted_key_columns().await;
+            return self.execute_uncommitted_key_columns(cleanup).await;
         };
         let scalar_fts_request = self.index_type == IndexType::Scalar
             && self
@@ -474,21 +474,7 @@ impl<'a> CreateIndexBuilder<'a> {
             self.index_uuid.as_ref(),
         )?;
 
-        let index_id = self.index_uuid.unwrap_or_else(Uuid::new_v4);
-        let index_dir = self.dataset.indices_dir().join(index_id.to_string());
-        if self.index_uuid.is_none() {
-            cleanup.directories.push(index_dir);
-        } else if self
-            .dataset
-            .table_state
-            .object_store
-            .exists(&index_dir.join(super::provenance::STAGED_COVERAGE_FILE))
-            .await?
-        {
-            return Err(Error::invalid_input(format!(
-                "Index UUID {index_id} already belongs to a staged build"
-            )));
-        }
+        let index_id = claim_index_id(self.dataset, self.index_uuid, cleanup).await?;
         let mut output_index_uuid = index_id;
         let observed = self.observe_build(train)?;
         let progress = observed.progress();
@@ -764,7 +750,10 @@ impl<'a> CreateIndexBuilder<'a> {
         .boxed()
     }
 
-    async fn execute_uncommitted_key_columns(&mut self) -> Result<(IndexMetadata, ObservedBuild)> {
+    async fn execute_uncommitted_key_columns(
+        &mut self,
+        cleanup: &mut IndexBuildCleanup,
+    ) -> Result<(IndexMetadata, ObservedBuild)> {
         let schema = self.dataset.schema();
         let mut key_fields: Vec<&lance_core::datatypes::Field> =
             Vec::with_capacity(self.columns.len());
@@ -815,7 +804,7 @@ impl<'a> CreateIndexBuilder<'a> {
             self.index_uuid.as_ref(),
         )?;
 
-        let index_id = self.index_uuid.unwrap_or_else(Uuid::new_v4);
+        let index_id = claim_index_id(self.dataset, self.index_uuid, cleanup).await?;
         let observed = self.observe_build(train)?;
         let created_index = training
             .build(
@@ -1448,6 +1437,31 @@ fn ensure_index_uuid_allowed(
     }
 
     Ok(())
+}
+
+/// Returns the UUID a build writes under. A UUID that Lance generates has its
+/// directory registered with `cleanup`. A caller's UUID is refused when its
+/// directory already holds the coverage record of a staged build.
+async fn claim_index_id(
+    dataset: &Dataset,
+    index_uuid: Option<Uuid>,
+    cleanup: &mut IndexBuildCleanup,
+) -> Result<Uuid> {
+    let index_id = index_uuid.unwrap_or_else(Uuid::new_v4);
+    let index_dir = dataset.indices_dir().join(index_id.to_string());
+    if index_uuid.is_none() {
+        cleanup.directories.push(index_dir);
+    } else if dataset
+        .table_state
+        .object_store
+        .exists(&index_dir.join(super::provenance::STAGED_COVERAGE_FILE))
+        .await?
+    {
+        return Err(Error::invalid_input(format!(
+            "Index UUID {index_id} already belongs to a staged build"
+        )));
+    }
+    Ok(index_id)
 }
 
 impl<'a> IntoFuture for CreateIndexBuilder<'a> {
@@ -6859,5 +6873,78 @@ mod tests {
             "{error}"
         );
         assert!(dataset.load_indices().await.unwrap().is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn create_index_on_key_columns_removes_the_directory_of_a_failed_build(
+        #[values(false, true)] uncommitted: bool,
+    ) {
+        let mut dataset = gen_batch()
+            .col("a", lance_datagen::array::step::<Int32Type>())
+            .col("b", lance_datagen::array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(10))
+            .await
+            .unwrap();
+        let params = ScalarIndexParams::new("keycolumnstest".to_string());
+        // The test plugin completes this stage once it has written its file.
+        let progress = Arc::new(FailAfterStage {
+            stage: "write_key_columns",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let mut builder = dataset
+            .create_index_builder(&["a", "b"], IndexType::Scalar, &params)
+            .progress(progress.clone());
+        let error = if uncommitted {
+            builder.execute_uncommitted().await.unwrap_err()
+        } else {
+            builder.await.unwrap_err()
+        };
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert_eq!(progress.completed.load(Ordering::SeqCst), 1);
+        assert!(index_dir_names(&dataset).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_index_on_key_columns_refuses_the_uuid_of_a_staged_build() {
+        let mut dataset = gen_batch()
+            .col("a", lance_datagen::array::step::<Int32Type>())
+            .col("b", lance_datagen::array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(10))
+            .await
+            .unwrap();
+        let params = ScalarIndexParams::new("keycolumnstest".to_string());
+        let staged = dataset
+            .create_index_builder(&["a", "b"], IndexType::Scalar, &params)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let error = dataset
+            .create_index_builder(&["a", "b"], IndexType::Scalar, &params)
+            .index_uuid(staged.uuid)
+            .execute_uncommitted()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("already belongs to a staged build"),
+            "{error}"
+        );
+
+        // The refused build leaves the staged build as it was.
+        let directory = dataset.indices_dir().join(staged.uuid.to_string());
+        let store = &dataset.table_state.object_store;
+        let mut staged_files = vec![crate::index::provenance::STAGED_COVERAGE_FILE];
+        staged_files.extend(staged.files.iter().flatten().map(|file| file.path.as_str()));
+        assert_eq!(staged_files.len(), 2);
+        for file in staged_files {
+            assert!(
+                store.exists(&directory.clone().join(file)).await.unwrap(),
+                "{file}"
+            );
+        }
     }
 }
