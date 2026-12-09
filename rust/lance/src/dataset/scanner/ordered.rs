@@ -628,14 +628,21 @@ impl Scanner {
 
         if let Some(mut chosen) = best_candidate {
             let unreadable = |source| OrderedIndexDecline::unreadable(column, None, source);
+            // `fast_search` reads only the fragments that every index in the filter
+            // covers, so the merge leaves out the fragments that the sort skips.
+            let fast_search_scope = filter_covered.as_ref().filter(|_| self.fast_search);
+            let unindexed_frags: Vec<Fragment> = fragments
+                .iter()
+                .filter(|fragment| {
+                    let id = fragment.id as u32;
+                    !chosen.usable_bitmap.contains(id)
+                        && fast_search_scope.is_none_or(|scope| scope.contains(id))
+                })
+                .cloned()
+                .collect();
             if let Some(fetch) = fetch
-                && chosen.usable_fragments < fragments.len()
+                && !unindexed_frags.is_empty()
             {
-                let unindexed_frags: Vec<Fragment> = fragments
-                    .iter()
-                    .filter(|fragment| !chosen.usable_bitmap.contains(fragment.id as u32))
-                    .cloned()
-                    .collect();
                 let unindexed_filter = expr_filter
                     .full_expr
                     .as_ref()
