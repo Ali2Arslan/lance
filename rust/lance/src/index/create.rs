@@ -6920,6 +6920,16 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
+        // A second build writes the same bytes as the staged build, so the
+        // staged build's file cannot show whether the refused build wrote.
+        // Replace it with a marker, which a build that writes would overwrite.
+        let directory = dataset.indices_dir().join(staged.uuid.to_string());
+        let store = dataset.table_state.object_store.clone();
+        let staged_file = directory
+            .clone()
+            .join(staged.files.as_ref().unwrap()[0].path.as_str());
+        let marker: &[u8] = b"written before the refused build";
+        store.put(&staged_file, marker).await.unwrap();
         let error = dataset
             .create_index_builder(&["a", "b"], IndexType::Scalar, &params)
             .index_uuid(staged.uuid)
@@ -6935,8 +6945,6 @@ mod tests {
         );
 
         // The refused build leaves the staged build as it was.
-        let directory = dataset.indices_dir().join(staged.uuid.to_string());
-        let store = &dataset.table_state.object_store;
         let mut staged_files = vec![crate::index::provenance::STAGED_COVERAGE_FILE];
         staged_files.extend(staged.files.iter().flatten().map(|file| file.path.as_str()));
         assert_eq!(staged_files.len(), 2);
@@ -6946,5 +6954,10 @@ mod tests {
                 "{file}"
             );
         }
+        assert_eq!(
+            store.read_one_all(&staged_file).await.unwrap().as_ref(),
+            marker,
+            "the refused build wrote into the staged build's directory"
+        );
     }
 }
