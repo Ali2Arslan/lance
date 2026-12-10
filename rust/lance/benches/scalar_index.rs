@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arrow_array::{
     RecordBatchReader, UInt32Array,
@@ -329,17 +330,55 @@ fn bench_ordered_limit(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_build(c: &mut Criterion) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tempdir = TempStrDir::default();
+    let data = gen_batch()
+        .col("values", array::rand::<UInt32Type>())
+        .into_reader_rows(RowCount::from(10_000), BatchCount::from(1_000));
+    let dataset = rt
+        .block_on(Dataset::write(data, tempdir.as_str(), None))
+        .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 10);
+    let params = ScalarIndexParams::default();
+
+    let mut group = c.benchmark_group("build");
+    group.bench_function("btree_one_column", |b| {
+        b.iter_custom(|iters| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iters {
+                let mut dataset = dataset.clone();
+                let start = Instant::now();
+                let index = rt
+                    .block_on(async {
+                        dataset
+                            .create_index_builder(&["values"], IndexType::BTree, &params)
+                            .execute_uncommitted()
+                            .await
+                    })
+                    .unwrap();
+                elapsed += start.elapsed();
+                assert_eq!(index.fragment_bitmap.map(|bitmap| bitmap.len()), Some(10));
+                std::fs::remove_dir_all(format!("{}/_indices/{}", tempdir.as_str(), index.uuid))
+                    .unwrap();
+            }
+            elapsed
+        })
+    });
+    group.finish();
+}
+
 #[cfg(target_os = "linux")]
 criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10)
         .with_profiler(PProfProfiler::new(100, Output::Flamegraph(None)));
-    targets = bench_baseline, bench_warm_indexed, bench_ordered_limit);
+    targets = bench_baseline, bench_warm_indexed, bench_ordered_limit, bench_build);
 
 #[cfg(not(target_os = "linux"))]
 criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10);
-    targets = bench_baseline, bench_warm_indexed, bench_ordered_limit);
+    targets = bench_baseline, bench_warm_indexed, bench_ordered_limit, bench_build);
 
 criterion_main!(benches);
