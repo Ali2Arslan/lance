@@ -628,14 +628,21 @@ impl Scanner {
 
         if let Some(mut chosen) = best_candidate {
             let unreadable = |source| OrderedIndexDecline::unreadable(column, None, source);
+            // `fast_search` reads only the fragments that every index in the filter
+            // covers, so the merge leaves out the fragments that the sort skips.
+            let fast_search_scope = filter_covered.as_ref().filter(|_| self.fast_search);
+            let unindexed_frags: Vec<Fragment> = fragments
+                .iter()
+                .filter(|fragment| {
+                    let id = fragment.id as u32;
+                    !chosen.usable_bitmap.contains(id)
+                        && fast_search_scope.is_none_or(|scope| scope.contains(id))
+                })
+                .cloned()
+                .collect();
             if let Some(fetch) = fetch
-                && chosen.usable_fragments < fragments.len()
+                && !unindexed_frags.is_empty()
             {
-                let unindexed_frags: Vec<Fragment> = fragments
-                    .iter()
-                    .filter(|fragment| !chosen.usable_bitmap.contains(fragment.id as u32))
-                    .cloned()
-                    .collect();
                 let unindexed_filter = expr_filter
                     .full_expr
                     .as_ref()
@@ -2422,5 +2429,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    const BTREE_ON_EVERY_FRAGMENT: &[&[u32]] = &[&[0, 1], &[2, 3, 4]];
+    const BTREE_ON_THREE_FRAGMENTS: &[&[u32]] = &[&[0], &[1, 2]];
+
+    /// Writes five fragments of 60 rows. The segments of `ts_idx` cover
+    /// `btree_segments`, and a bitmap index on `text` covers
+    /// `text_index_fragments`.
+    async fn partly_indexed_dataset(
+        btree_segments: &[&[u32]],
+        text_index_fragments: &[u32],
+    ) -> Dataset {
+        let batch = rows(0..ROWS);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 60,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        index_segments(&mut dataset, &btree(), btree_segments).await;
+        let text_index = dataset
+            .create_index_builder(
+                &["text"],
+                IndexType::Bitmap,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+            )
+            .name("text_idx".into())
+            .fragments(text_index_fragments.to_vec())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("text_idx", "text", vec![text_index])
+            .await
+            .unwrap();
+        dataset
+    }
+
+    /// With `fast_search`, a filter that searches an index reads only the
+    /// fragments that every index it searches covers, so the ordered read
+    /// returns no row of the fragments in `skipped`. Without `fast_search` it
+    /// returns their rows, and a scan without a filter reads every fragment
+    /// either way.
+    ///
+    /// The rows are compared with the sort's as the key sequence and the
+    /// sorted ids, which does not depend on the order of tied rows. NULL is
+    /// the only repeated key, and the limit exceeds the 8 NULL keys, so it
+    /// never cuts a tie.
+    #[rstest]
+    #[case::filter_index_covers_fragments_the_btree_misses(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2, 3, 4], Some("text = 'odd'"), &[])]
+    #[case::btree_covers_a_fragment_the_filter_index_misses(BTREE_ON_EVERY_FRAGMENT, &[0, 1, 2, 3], Some("text = 'odd'"), &[4])]
+    #[case::neither_index_covers_two_fragments(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2], Some("text = 'odd'"), &[3, 4])]
+    #[case::each_index_misses_a_fragment_the_other_covers(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 3], Some("text = 'odd'"), &[2, 4])]
+    #[case::range_of_the_order_column(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2, 3, 4], Some("ts >= 100"), &[3, 4])]
+    #[case::in_list_of_the_order_column(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2, 3, 4], Some("ts IN (200, 210, 250)"), &[3, 4])]
+    #[case::negation_on_the_order_column(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2, 3, 4], Some("ts != 7"), &[3, 4])]
+    #[case::order_column_and_another_index(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 3], Some("ts >= 100 AND text = 'odd'"), &[2, 3, 4])]
+    #[case::no_filter(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2, 3, 4], None, &[])]
+    #[tokio::test]
+    async fn test_ordered_read_honors_fast_search(
+        #[case] btree_segments: &[&[u32]],
+        #[case] text_index_fragments: &[u32],
+        #[case] filter: Option<&str>,
+        #[case] skipped: &[u32],
+        #[values(false, true)] fast_search: bool,
+        #[values(OrderedIndexMode::Auto, OrderedIndexMode::Required)] mode: OrderedIndexMode,
+        #[values(true, false)] ascending: bool,
+    ) {
+        let dataset = partly_indexed_dataset(btree_segments, text_index_fragments).await;
+        let ordering = if ascending {
+            ColumnOrdering::asc_nulls_first("ts".into())
+        } else {
+            ColumnOrdering::desc_nulls_last("ts".into())
+        };
+        let configure = |scanner: &mut Scanner| {
+            scanner
+                .project(&["id", "ts"])
+                .unwrap()
+                .order_by(Some(vec![ordering.clone()]))
+                .unwrap()
+                .limit(Some(10), None)
+                .unwrap();
+            if let Some(filter) = filter {
+                scanner.filter(filter).unwrap();
+            }
+            if fast_search {
+                scanner.fast_search();
+            }
+        };
+        let keys_and_ids = |rows: &RecordBatch| {
+            let mut ids = rows["id"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            (rows["ts"].clone(), ids)
+        };
+        let (plan, rows) = scan(&dataset, &configure, mode).await;
+        let (_, sorted_rows) = scan(&dataset, &configure, OrderedIndexMode::Off).await;
+        assert!(plan.contains("OrderedIndexScan"), "{plan}");
+        assert_eq!(keys_and_ids(&rows), keys_and_ids(&sorted_rows), "{plan}");
+        let (_, ids) = keys_and_ids(&rows);
+        let reads_skipped = ids.iter().any(|id| skipped.contains(&(*id as u32 / 60)));
+        assert_eq!(reads_skipped, !fast_search && !skipped.is_empty(), "{plan}");
+    }
+
+    /// A filter that no index answers is not narrowed by `fast_search`, so the
+    /// sort that the declined read falls back to still returns rows of the
+    /// fragments that the B-tree misses.
+    #[tokio::test]
+    async fn test_ordered_decline_with_fast_search_and_no_index_search() {
+        let dataset = partly_indexed_dataset(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2]).await;
+        let expect = Expect::Sort {
+            reason_prefix: "filter `v >= Int64(1000)` is not one exact search of an index on \
+                            column 'ts'",
+        };
+        let rows = assert_ordered_read(
+            &dataset,
+            |scanner: &mut Scanner| {
+                order_by_ts(scanner)
+                    .filter("v >= 1000")
+                    .unwrap()
+                    .fast_search();
+            },
+            expect,
+        )
+        .await;
+        let ids = rows["id"].as_primitive::<Int32Type>().values();
+        assert!(ids.iter().any(|id| *id >= 180), "{ids:?}");
     }
 }
