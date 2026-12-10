@@ -915,6 +915,8 @@ mod tests {
     use crate::utils::test::covering::declare_covering;
     use crate::{Dataset, Error};
 
+    mod residual;
+
     const ROWS: i32 = 300;
     const FRAGMENT_ROWS: usize = 100;
     const INDEX: &str = "ts_idx";
@@ -1318,12 +1320,6 @@ mod tests {
             .order_by(Some(vec![ColumnOrdering::asc_nulls_last("v".into())]))
             .unwrap();
     }, "column 'v' has no ordered index that this scan can read")]
-    #[case::filter_on_another_column(|scanner: &mut Scanner| {
-        scanner.filter("v > 100").unwrap();
-    }, "filter `v > Int64(100)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
-    #[case::filter_with_a_residual(|scanner: &mut Scanner| {
-        scanner.filter("ts > 5 AND v < 2000").unwrap();
-    }, "filter `ts > Int32(5) AND v < Int64(2000)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
     #[case::row_id_prefilter(|scanner: &mut Scanner| {
         scanner.with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..50)));
     }, "the row id prefilter is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
@@ -1340,6 +1336,24 @@ mod tests {
     #[case::row_id_take(|scanner: &mut Scanner| {
         scanner.filter("_rowid IN (1, 2, 3)").unwrap();
     }, "filter `_rowid = UInt64(1) OR _rowid = UInt64(2) OR _rowid = UInt64(3)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
+    #[case::row_id_take_with_a_residual(|scanner: &mut Scanner| {
+        scanner.filter("_rowid = 5 AND text = 'odd'").unwrap();
+    }, r#"filter `_rowid = UInt64(5) AND text = Utf8("odd")` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit"#)]
+    #[case::row_address_take(|scanner: &mut Scanner| {
+        scanner.filter("_rowaddr = 4294967298").unwrap();
+    }, "filter `_rowaddr = UInt64(4294967298)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
+    #[case::row_offset_take(|scanner: &mut Scanner| {
+        scanner.filter("_rowoffset IN (1, 2, 3)").unwrap();
+    }, "filter `_rowoffset = UInt64(1) OR _rowoffset = UInt64(2) OR _rowoffset = UInt64(3)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
+    #[case::row_offset_filter(|scanner: &mut Scanner| {
+        scanner.filter("_rowoffset >= 150").unwrap();
+    }, "filter `_rowoffset >= UInt64(150)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
+    #[case::row_offset_filter_with_a_residual(|scanner: &mut Scanner| {
+        scanner.filter("_rowoffset >= 150 AND text = 'even'").unwrap();
+    }, "filter `_rowoffset >= UInt64(150)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
+    #[case::volatile_filter(|scanner: &mut Scanner| {
+        scanner.filter("random() < 2").unwrap();
+    }, "filter `_lance_compare_floats(random(), ")]
     #[case::vector_search(|scanner: &mut Scanner| {
         scanner.nearest("vec", &Float32Array::from(vec![10.0, 10.0]), 30).unwrap();
     }, "the scan runs a vector search, which an ordered index read of column 'ts' cannot serve")]
@@ -1366,6 +1380,100 @@ mod tests {
             reason_prefix: reason,
         };
         assert_ordered_read(&dataset, configure, expect).await;
+    }
+
+    #[rstest]
+    #[case::two_takes(
+        "_rowoffset = 1 AND _rowoffset = 2",
+        "_rowoffset = UInt64(1) AND _rowoffset = UInt64(2)"
+    )]
+    #[case::two_takes_with_a_residual(
+        "_rowoffset = 1 AND _rowoffset = 2 AND v > 5",
+        "_rowoffset = UInt64(1) AND _rowoffset = UInt64(2) AND v > Int64(5)"
+    )]
+    #[tokio::test]
+    async fn test_ordered_decline_row_offset_filter_that_the_sort_rejects(
+        #[case] filter: &str,
+        #[case] displayed_filter: &str,
+        #[values(false, true)] covered: bool,
+    ) {
+        let mut dataset = dataset(WriteParams::default()).await;
+        if covered {
+            cover_v(&mut dataset).await;
+        }
+        let scanner = |mode| {
+            let mut scanner = dataset.scan();
+            order_by_ts(&mut scanner).filter(filter).unwrap();
+            scanner.ordered_index(mode);
+            scanner
+        };
+        // Each conjunct is a take by `_rowoffset`, so the scan defers none of them, and
+        // together they are not a take. The sort cannot plan that filter either, so `auto`
+        // fails as `off` does.
+        let mut sort_errors = Vec::new();
+        for mode in [OrderedIndexMode::Off, OrderedIndexMode::Auto] {
+            let scanner = scanner(mode);
+            let plan_error = scanner.explain_plan(true).await.unwrap_err();
+            let scan_error = scanner.try_into_batch().await.unwrap_err();
+            sort_errors.push((plan_error.to_string(), scan_error.to_string()));
+        }
+        assert_eq!(sort_errors[1], sort_errors[0]);
+        let declined = format!(
+            "OrderedIndexScan declined: filter `{displayed_filter}` is not one exact search of \
+             an index on column 'ts', so an ordered read cannot apply it before the limit"
+        );
+        let scanner = scanner(OrderedIndexMode::Required);
+        let error = scanner.explain_plan(true).await.unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidInput { .. }) && error.to_string().contains(&declined),
+            "{error}"
+        );
+        let scan_error = scanner.try_into_batch().await.unwrap_err();
+        assert_eq!(scan_error.to_string(), error.to_string());
+    }
+
+    // Reading a row version column needs stable row ids, which make the ordered read decline
+    // before it looks at the filter. Without them the scan fails under every mode, and the
+    // ordered read must not plan a read that fails in another way.
+    #[tokio::test]
+    async fn test_ordered_decline_row_version_filter() {
+        let dataset = dataset(WriteParams::default()).await;
+        let configure = |scanner: &mut Scanner| {
+            order_by_ts(scanner)
+                .filter("_row_created_at_version = 1")
+                .unwrap();
+        };
+        let mut plans = Vec::new();
+        for mode in [OrderedIndexMode::Auto, OrderedIndexMode::Off] {
+            let mut scanner = dataset.scan();
+            configure(&mut scanner);
+            scanner.ordered_index(mode);
+            plans.push(scanner.explain_plan(false).await.unwrap());
+            let error = scanner.try_into_batch().await.unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidInput { .. })
+                    && error.to_string().contains("requires stable row ids"),
+                "{error}"
+            );
+        }
+        assert_eq!(plans[0], plans[1]);
+        let declined = "OrderedIndexScan declined: filter `_row_created_at_version = ";
+        let mut scanner = dataset.scan();
+        configure(&mut scanner);
+        let verbose_plan = scanner.explain_plan(true).await.unwrap();
+        assert!(
+            verbose_plan.lines().last().unwrap().starts_with(declined),
+            "{verbose_plan}"
+        );
+        let error = scanner
+            .ordered_index(OrderedIndexMode::Required)
+            .explain_plan(false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidInput { .. }) && error.to_string().contains(declined),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -2491,6 +2599,8 @@ mod tests {
     #[case::negation_on_the_order_column(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2, 3, 4], Some("ts != 7"), &[3, 4])]
     #[case::order_column_and_another_index(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 3], Some("ts >= 100 AND text = 'odd'"), &[2, 3, 4])]
     #[case::no_filter(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2, 3, 4], None, &[])]
+    #[case::residual_beside_a_range_of_the_order_column(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2, 3, 4], Some("ts >= 100 AND v >= 1000"), &[3, 4])]
+    #[case::residual_without_an_index_search(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2], Some("v >= 1000"), &[])]
     #[tokio::test]
     async fn test_ordered_read_honors_fast_search(
         #[case] btree_segments: &[&[u32]],
@@ -2534,30 +2644,5 @@ mod tests {
         let (_, ids) = keys_and_ids(&rows);
         let reads_skipped = ids.iter().any(|id| skipped.contains(&(*id as u32 / 60)));
         assert_eq!(reads_skipped, !fast_search && !skipped.is_empty(), "{plan}");
-    }
-
-    /// A filter that no index answers is not narrowed by `fast_search`, so the
-    /// sort that the declined read falls back to still returns rows of the
-    /// fragments that the B-tree misses.
-    #[tokio::test]
-    async fn test_ordered_decline_with_fast_search_and_no_index_search() {
-        let dataset = partly_indexed_dataset(BTREE_ON_THREE_FRAGMENTS, &[0, 1, 2]).await;
-        let expect = Expect::Sort {
-            reason_prefix: "filter `v >= Int64(1000)` is not one exact search of an index on \
-                            column 'ts'",
-        };
-        let rows = assert_ordered_read(
-            &dataset,
-            |scanner: &mut Scanner| {
-                order_by_ts(scanner)
-                    .filter("v >= 1000")
-                    .unwrap()
-                    .fast_search();
-            },
-            expect,
-        )
-        .await;
-        let ids = rows["id"].as_primitive::<Int32Type>().values();
-        assert!(ids.iter().any(|id| *id >= 180), "{ids:?}");
     }
 }
