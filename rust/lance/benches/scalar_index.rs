@@ -176,28 +176,37 @@ async fn warm_indexed_isin_search(index: &dyn ScalarIndex, query: &SargableQuery
     assert_eq!(row_ids.true_rows().len(), Some(3));
 }
 
+const ORDERED_LIMIT_BATCHES: u32 = 100;
+const ORDERED_LIMIT_BATCH_ROWS: u32 = 100_000;
+
+fn ordered_limit_rows(segment: u32, batches: u32) -> impl RecordBatchReader {
+    gen_batch()
+        .with_seed(Seed::from(DEFAULT_SEED.0 + u64::from(segment)))
+        .col("ts", array::rand::<UInt64Type>())
+        .col("id", array::step::<UInt64Type>())
+        .into_reader_rows(
+            RowCount::from(u64::from(ORDERED_LIMIT_BATCH_ROWS)),
+            BatchCount::from(batches),
+        )
+}
+
+fn ordered_limit_write_params() -> WriteParams {
+    WriteParams {
+        max_rows_per_file: 1_000_000,
+        ..Default::default()
+    }
+}
+
 async fn ordered_limit_dataset(tempdir: &TempStrDir, segments: u32) -> Dataset {
-    const BATCHES: u32 = 100;
+    const BATCHES: u32 = ORDERED_LIMIT_BATCHES;
     assert_eq!(
         BATCHES % segments,
         0,
         "{segments} segments must split {BATCHES} batches evenly"
     );
     let batches_per_segment = BATCHES / segments;
-    let data = |segment: u32| {
-        gen_batch()
-            .with_seed(Seed::from(DEFAULT_SEED.0 + u64::from(segment)))
-            .col("ts", array::rand::<UInt64Type>())
-            .col("id", array::step::<UInt64Type>())
-            .into_reader_rows(
-                RowCount::from(100_000),
-                BatchCount::from(batches_per_segment),
-            )
-    };
-    let params = WriteParams {
-        max_rows_per_file: 1_000_000,
-        ..Default::default()
-    };
+    let data = |segment: u32| ordered_limit_rows(segment, batches_per_segment);
+    let params = ordered_limit_write_params();
     let mut dataset = Dataset::write(data(0), tempdir.as_str(), Some(params.clone()))
         .await
         .unwrap();
@@ -295,7 +304,18 @@ fn bench_ordered_limit(c: &mut Criterion) {
     let mut group = c.benchmark_group("ordered_limit");
     for segments in [1, 4] {
         let tempdir = TempStrDir::default();
-        let dataset = rt.block_on(ordered_limit_dataset(&tempdir, segments));
+        let mut dataset = rt.block_on(ordered_limit_dataset(&tempdir, segments));
+        // A B-tree on `id` answers `id < n` exactly. The `id` of a row restarts at 0 in each
+        // segment.
+        rt.block_on(dataset.create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        ))
+        .unwrap();
+        let segment_rows = ORDERED_LIMIT_BATCHES * ORDERED_LIMIT_BATCH_ROWS / segments;
         group.bench_with_input(
             BenchmarkId::new("ordered_index_auto", segments),
             &dataset,
@@ -314,17 +334,55 @@ fn bench_ordered_limit(c: &mut Criterion) {
                 });
             },
         );
-        group.bench_with_input(
-            BenchmarkId::new("declined_by_filter", segments),
-            &dataset,
-            |b, dataset| {
+        // A residual that keeps half of the rows and one that keeps one row in 10,000. Then
+        // a residual beside an index search that keeps half of the rows and beside one that
+        // keeps 4,000 rows: `auto` sorts those, so they run a required read. The last
+        // filter has no residual, and its index search selects few enough rows for `auto`
+        // to take them in place of a walk.
+        let (auto, required) = (OrderedIndexMode::Auto, OrderedIndexMode::Required);
+        for (name, filter, mode) in [
+            ("residual_50%", "id % 2 = 0".to_string(), auto),
+            ("residual_0.01%", "id % 10000 = 0".to_string(), auto),
+            (
+                "required_index_50%_residual_50%",
+                format!("id < {} AND id % 2 = 0", segment_rows / 2),
+                required,
+            ),
+            (
+                "required_index_0.04%_residual_50%",
+                format!("id < {} AND id % 2 = 0", 4_000 / segments),
+                required,
+            ),
+            ("index_0.04%", format!("id < {}", 4_000 / segments), auto),
+        ] {
+            group.bench_with_input(BenchmarkId::new(name, segments), &dataset, |b, dataset| {
                 b.iter(|| {
                     rt.block_on(ordered_limit(dataset, |scanner| {
-                        scanner.filter("id >= 0").unwrap();
+                        scanner.filter(&filter).unwrap().ordered_index(mode);
                     }))
                 });
-            },
-        );
+            });
+        }
+    }
+    // One fragment in eleven is newer than `ts_idx`, so the read merges its rows in.
+    let tempdir = TempStrDir::default();
+    let mut dataset = rt.block_on(ordered_limit_dataset(&tempdir, 1));
+    rt.block_on(dataset.append(
+        ordered_limit_rows(1, ORDERED_LIMIT_BATCHES / 10),
+        Some(ordered_limit_write_params()),
+    ))
+    .unwrap();
+    for (name, filter) in [
+        ("unindexed_9%_residual_50%", "id % 2 = 0"),
+        ("unindexed_9%_residual_0.01%", "id % 10000 = 0"),
+    ] {
+        group.bench_with_input(BenchmarkId::new(name, 1), &dataset, |b, dataset| {
+            b.iter(|| {
+                rt.block_on(ordered_limit(dataset, |scanner| {
+                    scanner.filter(filter).unwrap();
+                }))
+            });
+        });
     }
     group.finish();
 }
