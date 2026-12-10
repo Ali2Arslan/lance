@@ -113,6 +113,7 @@ pub struct OrderedIndexScanExec {
     options: SortOptions,
     resume_after: Option<ScalarValue>,
     fetch: Option<usize>,
+    residual_label: Option<String>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -378,6 +379,7 @@ impl OrderedIndexScanExec {
             options,
             resume_after,
             fetch: None,
+            residual_label: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         };
@@ -399,6 +401,13 @@ impl OrderedIndexScanExec {
         self.filter_expr = Some(filter_expr);
         self.cached_filter_mask = Arc::new(tokio::sync::OnceCell::new());
         self.take_sparse_matches = take_sparse_matches;
+        self
+    }
+
+    /// Show `residual` on the plan line. The scan does not evaluate it. A filter
+    /// above the scan applies it to the rows the scan emits.
+    pub(crate) fn with_residual_label(mut self, residual: Option<String>) -> Self {
+        self.residual_label = residual;
         self
     }
 
@@ -882,6 +891,9 @@ impl DisplayAs for OrderedIndexScanExec {
         }
         if let Some(filter) = &self.filter_expr {
             write!(f, "{separator}filter={filter}")?;
+        }
+        if let Some(residual) = &self.residual_label {
+            write!(f, "{separator}residual={residual}")?;
         }
         Ok(())
     }

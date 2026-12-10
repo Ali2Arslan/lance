@@ -1763,3 +1763,100 @@ async fn test_ordered_residual_with_a_stale_inexact_index() {
     )
     .await;
 }
+
+#[test]
+fn test_ordered_residual_budget_saturates() {
+    assert_eq!(super::super::residual_budget([0], usize::MAX), usize::MAX);
+    // Only a 64-bit row count can overflow the sum of the rows.
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        super::super::residual_budget([usize::MAX, usize::MAX], 1),
+        (u64::MAX / 1024) as usize
+    );
+}
+
+const ABOVE_THE_THRESHOLD: &str = "limit 10001 exceeds non-covering ordered scan threshold 10000";
+const ABOVE_ONE_BATCH: &str = "ordered_index=auto holds the page of a read with a residual, and \
+                               offset plus limit 10001 exceeds the batch size 8192";
+
+// Under `auto`, a limit above 10,000 keeps the sort when the read would take a column for
+// every row the scan emits. A column the residual reads counts as a projected column does.
+// The limit is also above the default batch size, 8,192. Where both rules decline the read,
+// the threshold's reason prints.
+#[rstest]
+#[case::residual_on_another_column("v > 100", None, Some(ABOVE_THE_THRESHOLD))]
+#[case::another_column_in_one_batch("v > 100", Some(16_384), Some(ABOVE_THE_THRESHOLD))]
+#[case::residual_on_the_order_column("ts % 2 = 0", None, Some(ABOVE_ONE_BATCH))]
+#[case::order_column_in_one_batch("ts % 2 = 0", Some(16_384), None)]
+#[tokio::test]
+async fn test_ordered_residual_with_a_limit_above_the_take_threshold(
+    #[case] filter: &str,
+    #[case] batch_size: Option<usize>,
+    #[case] declined: Option<&str>,
+) {
+    let dataset = Rows::Indexed.dataset().await;
+    let configure = |scanner: &mut Scanner| {
+        scanner
+            .project(&["ts"])
+            .unwrap()
+            .filter(filter)
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(10_001), None)
+            .unwrap();
+        if let Some(batch_size) = batch_size {
+            scanner.batch_size(batch_size);
+        }
+    };
+    let (sorted_plan, sorted_rows) = scan(&dataset, &configure, OrderedIndexMode::Off).await;
+    assert!(sorted_rows.num_rows() > 0);
+    let mut scanner = dataset.scan();
+    configure(&mut scanner);
+    let plan = scanner.explain_plan(false).await.unwrap();
+    let verbose_plan = scanner.explain_plan(true).await.unwrap();
+    if let Some(declined) = declined {
+        assert_eq!(plan, sorted_plan);
+        let declined = format!(
+            "OrderedIndexScan declined: column 'ts' cannot be read in key order from an index \
+             because {declined}"
+        );
+        assert_eq!(
+            verbose_plan.lines().last().unwrap(),
+            declined,
+            "{verbose_plan}"
+        );
+    } else {
+        assert!(
+            plan.contains("OrderedIndexScan: index=ts_idx") && plan.contains("residual="),
+            "{plan}"
+        );
+        assert!(!verbose_plan.contains("declined"), "{verbose_plan}");
+    }
+    // Neither filter keeps a row with a NULL key, so no two rows tie.
+    assert_eq!(scanner.try_into_batch().await.unwrap(), sorted_rows);
+    let (required_plan, required_rows) =
+        scan(&dataset, &configure, OrderedIndexMode::Required).await;
+    assert!(
+        required_plan.contains("OrderedIndexScan: index=ts_idx")
+            && required_plan.contains("residual="),
+        "{required_plan}"
+    );
+    assert_eq!(required_rows, sorted_rows);
+}
+
+// The read would ask `id_idx` for the rows that `id < 100` selects. An overlay that is newer
+// than the index changes an `id`, so the read declines before it asks.
+#[tokio::test]
+async fn test_ordered_decline_residual_beside_a_stale_index_search() {
+    let dataset = overlay(Rows::IdIndexed.dataset().await, "id", 4, -4).await;
+    let configure = |scanner: &mut Scanner| {
+        order_by_ts(scanner)
+            .filter("id < 100 AND text = 'even'")
+            .unwrap();
+    };
+    let expect = Expect::Sort {
+        reason_prefix: r#"data overlay on filter `id < Int32(100) AND text = Utf8("even")` is not one exact search of an index on column 'ts'"#,
+    };
+    assert_ordered_read(&dataset, configure, expect).await;
+}

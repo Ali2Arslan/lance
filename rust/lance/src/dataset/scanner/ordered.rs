@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use arrow_schema::SortOptions;
 use datafusion::catalog::Session;
+use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
-use lance_core::ROW_ADDR;
 use lance_core::datatypes::OnMissing;
+use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION, ROW_OFFSET};
 use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::AnyQuery;
 use lance_index::scalar::expression::ScalarIndexExpr;
@@ -21,13 +22,62 @@ use lance_index::scalar::registry::IndexOrderingCapability;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
+use super::source::TakeOperation;
 use super::{ColumnOrdering, FilterPlan, Scanner};
 use crate::Error;
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::{IndexDetails, fetch_index_details};
 use crate::index::scalar_logical::load_named_scalar_segments;
+use crate::io::exec::ordered_fallback::OrderedFallbackExec;
 use crate::io::exec::ordered_index_scan::OrderedIndexScanExec;
 use crate::io::exec::{FilterPlan as ExprFilterPlan, LanceFilterExec, Planner, project};
+
+// On 10,000,000 rows with `LIMIT 100`, 1024 was the fastest of 256, 512, 1024, and 2048 that
+// kept the read's p50 at most 0.3 times the sort's with a residual that keeps 50% of rows and
+// at most 1.5 times with one that keeps 0.01%. `rows / 256` took 2.0 times the sort at 0.01%.
+const ROWS_PER_RESIDUAL_CANDIDATE: u64 = 1024;
+const MIN_RESIDUAL_CANDIDATES_PER_ROW: usize = 4;
+
+/// An ordered index read that `Scanner::try_ordered_read` planned.
+pub(super) struct OrderedRead {
+    /// The scan of the index, with the rows of any fragment the index misses merged in.
+    pub(super) scan: Arc<dyn ExecutionPlan>,
+    /// Set when the scan's filter plan keeps a residual for the rows that `scan` emits.
+    pub(super) residual: Option<ResidualRead>,
+}
+
+/// How an ordered index read stops when a residual filter runs above its scan.
+pub(super) struct ResidualRead {
+    /// `offset + limit`, the matches after which the residual filter stops.
+    fetch: usize,
+    /// The scan's limit. A read with a budget that returns fewer rows gives up.
+    limit: usize,
+    /// The most rows the scan emits, or `None` for a read that never gives up. A read
+    /// with a budget applies no row mask. Its walk reads the index pages that its search
+    /// of the order column selects, and each segment emits at most this many live rows.
+    budget: Option<usize>,
+}
+
+impl ResidualRead {
+    pub(super) fn stop_at_fetch(
+        &self,
+        filter: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>, Error> {
+        let filter = filter.downcast_ref::<LanceFilterExec>().ok_or_else(|| {
+            Error::internal("the residual filter of an ordered index read is not a LanceFilterExec")
+        })?;
+        Ok(Arc::new(filter.with_fetch_limit(self.fetch)?))
+    }
+}
+
+fn residual_budget(live_rows: impl IntoIterator<Item = usize>, fetch: usize) -> usize {
+    let rows = live_rows.into_iter().fold(0_u64, |rows, fragment_rows| {
+        rows.saturating_add(fragment_rows as u64)
+    });
+    usize::try_from(rows / ROWS_PER_RESIDUAL_CANDIDATE)
+        .unwrap_or(usize::MAX)
+        .max(fetch.saturating_mul(MIN_RESIDUAL_CANDIDATES_PER_ROW))
+}
 
 /// Why a scan that orders by a column sorts its rows instead of reading an
 /// index on that column in key order.
@@ -72,8 +122,12 @@ pub enum OrderedIndexDecline {
         column: String,
         reason: Cow<'static, str>,
     },
-    /// `filter` would have to run after the read, so the read could not stop
-    /// at the limit.
+    /// The read does not apply `filter` to the rows it reads. `filter` is a
+    /// take by `_rowid`, `_rowaddr`, or `_rowoffset`, a filter that reads
+    /// `_rowoffset` or a row version column, a volatile filter, a row
+    /// prefilter, or a filter with an index that is older than a data overlay.
+    /// In a scan with cursor pagination it is any filter other than one exact
+    /// search of an index on the order column.
     ResidualFilter {
         column: String,
         filter: Cow<'static, str>,
@@ -223,7 +277,9 @@ pub enum OrderedIndexMode {
     #[default]
     Auto,
     /// Force the ordered index path and fail planning with
-    /// [`Error::InvalidInput`] when the scan cannot use it.
+    /// [`Error::InvalidInput`] when the scan cannot use it. The read never
+    /// sorts instead, so a filter that keeps few rows can make it read the
+    /// whole index.
     Required,
 }
 
@@ -280,6 +336,56 @@ impl Scanner {
     /// same error that planning does. A scan without `order_by` is not
     /// affected. Other uses of scalar indices are not affected.
     ///
+    /// The read applies the scan's filter before the limit, in two parts. Exact
+    /// searches of scalar indices run inside the scan. One search of the order
+    /// column's index, joined to the rest of the filter by `AND`, prunes that
+    /// index, and the other searches select the rows the scan may emit. The
+    /// rest of the filter is a residual, which a filter above the scan applies
+    /// to each row the scan emits. The residual is the whole filter when one of
+    /// its index searches is inexact. `Auto` takes a residual only when the
+    /// filter searches no index, or searches the order column's index once.
+    /// Beside any other index search it sorts, because the sort can use that
+    /// search to read fewer rows. [`Self::explain_plan`] shows the residual as
+    /// `residual=` on the `OrderedIndexScan` line. With a residual, the read
+    /// does not stop after `offset + limit` rows. It stops when the residual
+    /// has kept that many. Fragments outside the index coverage are read with
+    /// the whole filter and merged in. With [`Self::fast_search`], the read
+    /// skips the fragments that an index the filter searches does not cover, as
+    /// the sort does, also when the read does not ask that index.
+    ///
+    /// With a residual, `Auto` gives the scan a budget of rows to emit: one for
+    /// every 1,024 live rows of the dataset, and at least four for each row of
+    /// `offset + limit`. When the filtered page has fewer than `limit` rows
+    /// after the offset, the scan runs the plan that `Off` builds and returns
+    /// that plan's rows. A dataset with fewer matches than the limit takes this
+    /// path too. `explain_plan` shows that plan as the second child of
+    /// `OrderedFallback`, and [`Self::analyze_plan`] reports
+    /// `ordered_fallback=true` when the scan ran it. The budget caps the rows
+    /// the scan emits, not the index pages it reads, and rows merged in from
+    /// fragments outside the index coverage count toward it. It does not cap
+    /// the read of those fragments, which uses the whole filter before the
+    /// merge. The plan that `Off` builds includes those fragments too.
+    ///
+    /// Under `Auto` the scan holds the rows of the ordered read, with every
+    /// projected column, until the ordered read ends. So `Auto` takes a
+    /// residual only when `offset + limit` is at most the scan's batch size
+    /// ([`Self::batch_size`]), and the scan then holds at most as many rows as
+    /// one batch has. It reserves an estimate of their size in the memory pool,
+    /// and when a limited pool refuses them it tries the plan that `Off`
+    /// builds. `Auto` also sorts when the limit is above 10,000 and the scan
+    /// projects, or the residual reads, a column besides the order column.
+    /// `Required` has no budget, no batch size rule, and no limit threshold, so
+    /// when the residual matches fewer rows than the page needs, the read scans
+    /// the index to the end of the range that the filter selects.
+    ///
+    /// The read declines a take by `_rowid`, `_rowaddr`, or `_rowoffset`, a
+    /// filter that reads `_rowoffset` or a row version column, a volatile
+    /// filter such as `random() < 0.5`, and a filter with an index that is
+    /// older than a data overlay. Such a scan keeps the plan it has under
+    /// `Off`, and `Required` fails for it. A scan with cursor pagination reads
+    /// the index only without a filter or with one exact search of the order
+    /// column.
+    ///
     /// ```
     /// # use lance::dataset::scanner::{ColumnOrdering, OrderedIndexMode};
     /// # use lance::{Dataset, Result};
@@ -302,7 +408,7 @@ impl Scanner {
         ordering: &[ColumnOrdering],
         filter_plan: &mut FilterPlan,
         session: Option<&dyn Session>,
-    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+    ) -> Result<OrderedRead, OrderedIndexDecline> {
         self.try_ordered_read_impl(ordering, filter_plan, session, true, None)
             .await
     }
@@ -319,6 +425,7 @@ impl Scanner {
     ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
         self.try_ordered_read_impl(ordering, filter_plan, None, false, resume_after)
             .await
+            .map(|read| read.scan)
     }
 
     async fn try_ordered_read_impl(
@@ -328,7 +435,7 @@ impl Scanner {
         session: Option<&dyn Session>,
         apply_fetch: bool,
         resume_after: Option<datafusion::common::ScalarValue>,
-    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+    ) -> Result<OrderedRead, OrderedIndexDecline> {
         // Limit threshold under `OrderedIndexMode::Auto` for non-covering ordered scans so very
         // large limits on wide projections continue to use sequential scan + `SortExec` instead
         // of hundreds of thousands of random row-address takes.
@@ -412,26 +519,76 @@ impl Scanner {
         }
         let fragments = self.dataset.fragments();
         let expr_filter = &filter_plan.expr_filter_plan;
+        // A take reads its rows by id, address, or offset, and the read cannot produce
+        // `_rowoffset` or a row version column for the rows it reads. A volatile filter
+        // would run a second time on the rows of fragments the index misses, and again in
+        // the sort when the read gives up.
+        let is_residual = |expr: &Expr| {
+            TakeOperation::try_from_expr(expr).is_none()
+                && !expr.is_volatile()
+                && !Planner::column_names_in_expr(expr).iter().any(|name| {
+                    [
+                        ROW_OFFSET,
+                        ROW_CREATED_AT_VERSION,
+                        ROW_LAST_UPDATED_AT_VERSION,
+                    ]
+                    .contains(&name.as_str())
+                })
+        };
         // Cursor pagination retains a single same-column search and complete index coverage.
         // An unindexed input would also need to honor the cursor's resume bound.
-        let exact_index_query = match (&expr_filter.index_query, &expr_filter.full_expr) {
-            (None, None) => None,
+        let (exact_index_query, residual) = match (&expr_filter.index_query, &expr_filter.full_expr)
+        {
+            (None, None) => (None, None),
             (Some(index_query), _)
                 if apply_fetch && !expr_filter.has_refine() && !index_query.needs_recheck() =>
             {
-                Some(index_query)
+                (Some(index_query), None)
             }
             (Some(index_query @ ScalarIndexExpr::Query(_)), _)
                 if !apply_fetch && expr_filter.is_exact_index_search() =>
             {
-                Some(index_query)
+                (Some(index_query), None)
+            }
+            // The read applies an exact index query as it does without a refine step,
+            // and a filter above the scan applies the refine step. An inexact index
+            // query has to recheck each row with the whole filter, so the read does not
+            // ask its indices and the whole filter is the residual.
+            (index_query, Some(expr)) if apply_fetch && is_residual(expr) => {
+                match index_query.as_ref().filter(|query| !query.needs_recheck()) {
+                    Some(index_query) => (Some(index_query), expr_filter.refine_expr.clone()),
+                    None => (None, Some(expr.clone())),
+                }
             }
             (_, Some(expr)) => return Err(residual_filter(format!("filter `{expr}`"))),
             (Some(index_query), None) => {
                 return Err(residual_filter(format!("index query `{index_query}`")));
             }
         };
-        let filter_covered = if let Some(index_query) = exact_index_query
+        // With a residual the scan cannot stop at `offset + limit` rows. `Required` reads
+        // until the filter above the scan has its matches. `Auto` reads up to a budget, and
+        // the scan sorts instead when the budget runs out first. A fragment whose row count
+        // is unknown adds nothing to the budget, which only makes the read give up sooner.
+        let residual_read = residual.as_ref().zip(fetch).map(|(_, fetch)| ResidualRead {
+            fetch,
+            limit: fetch - self.offset.unwrap_or(0) as usize,
+            budget: (self.ordered_index != OrderedIndexMode::Required)
+                .then(|| residual_budget(fragments.iter().filter_map(Fragment::num_rows), fetch)),
+        });
+        let scan_fetch = match &residual_read {
+            Some(read) => read.budget,
+            None => fetch,
+        };
+        let has_budget = residual_read
+            .as_ref()
+            .is_some_and(|read| read.budget.is_some());
+        // `fast_search` reads only the fragments that every index in the filter's index
+        // query covers, whether or not the read applies that query.
+        let coverage_query = exact_index_query.or(expr_filter
+            .index_query
+            .as_ref()
+            .filter(|_| self.fast_search));
+        let filter_covered = if let Some(index_query) = coverage_query
             && apply_fetch
         {
             let (relevant_frags, _, stale_rows) = self
@@ -480,6 +637,45 @@ impl Scanner {
                 "the filter's search of index '{}'",
                 search.index_name
             )));
+        }
+        // The sort can use the filter's index searches to read fewer rows. A read in key
+        // order cannot use an inexact search, so it would apply the whole filter to each
+        // row the scan emits, and it can visit rows that an exact search of another index
+        // leaves out. So a read with a budget takes a residual only when the filter
+        // searches no index, or searches the order column's index once, which prunes the
+        // walk.
+        if has_budget
+            && expr_filter.index_query.is_some()
+            && pinned_same_col_index.is_none()
+            && let Some(expr) = &expr_filter.full_expr
+        {
+            return Err(OrderedIndexDecline::UnsupportedScan {
+                column: column.clone(),
+                reason: format!(
+                    "ordered_index=auto leaves filter `{expr}` to the sort, which can \
+                     use the filter's index search to read fewer rows"
+                )
+                .into(),
+            });
+        }
+        // The read takes the residual's columns for every row the scan emits, as it takes
+        // a projected column, so the same limit threshold applies.
+        if let Some(residual) = &residual
+            && self.ordered_index == OrderedIndexMode::Auto
+            && let Some(limit) = self.limit.and_then(|l| usize::try_from(l).ok())
+            && limit > MAX_NON_COVERING_ORDERED_SCAN_LIMIT
+            && Planner::column_names_in_expr(residual)
+                .iter()
+                .any(|name| name != column)
+        {
+            return Err(OrderedIndexDecline::UnsupportedScan {
+                column: column.clone(),
+                reason: format!(
+                    "limit {limit} exceeds non-covering ordered scan threshold \
+                     {MAX_NON_COVERING_ORDERED_SCAN_LIMIT}"
+                )
+                .into(),
+            });
         }
         let options = SortOptions {
             descending: !ordering.ascending,
@@ -627,6 +823,28 @@ impl Scanner {
         }
 
         if let Some(mut chosen) = best_candidate {
+            // A read with a budget ends in a node that holds the ordered rows until the
+            // ordered plan ends. The read is taken only when its page has at most as many
+            // rows as one batch of the scan. The check comes last, so that a scan with no
+            // index to read still says so.
+            if let Some(ResidualRead {
+                fetch,
+                budget: Some(_),
+                ..
+            }) = &residual_read
+            {
+                let batch_size = self.get_batch_size();
+                if *fetch > batch_size {
+                    return Err(OrderedIndexDecline::UnsupportedScan {
+                        column: column.clone(),
+                        reason: format!(
+                            "ordered_index=auto holds the page of a read with a residual, \
+                             and offset plus limit {fetch} exceeds the batch size {batch_size}"
+                        )
+                        .into(),
+                    });
+                }
+            }
             let unreadable = |source| OrderedIndexDecline::unreadable(column, None, source);
             // `fast_search` reads only the fragments that every index in the filter
             // covers, so the merge leaves out the fragments that the sort skips.
@@ -711,17 +929,27 @@ impl Scanner {
                     .with_extra_sorted_inputs(vec![sorted_unindexed])
                     .map_err(unreadable)?;
             }
-            let plan = if let Some(fetch) = fetch {
-                chosen.exec.with_fetch(Some(fetch)).ok_or_else(|| {
+            let residual_label = residual.as_ref().map(ToString::to_string);
+            let exec = chosen.exec.with_residual_label(residual_label);
+            let scan = if let Some(fetch) = scan_fetch {
+                exec.with_fetch(Some(fetch)).ok_or_else(|| {
                     unreadable(Error::internal(
                         "OrderedIndexScanExec does not accept a fetch",
                     ))
                 })?
             } else {
-                Arc::new(chosen.exec)
+                Arc::new(exec)
             };
-            filter_plan.disable_refine();
-            return Ok(plan);
+            match residual {
+                None => filter_plan.disable_refine(),
+                Some(residual) => {
+                    filter_plan.expr_filter_plan = ExprFilterPlan::new_refine_only(residual);
+                }
+            }
+            return Ok(OrderedRead {
+                scan,
+                residual: residual_read,
+            });
         }
 
         if matches!(decline, OrderedIndexDecline::NoIndex { .. }) {
@@ -741,6 +969,33 @@ impl Scanner {
             }
         }
         Err(decline)
+    }
+
+    /// Wraps `ordered`, the scan's plan around an ordered read with a residual, so that
+    /// the scan returns the rows of the plan it builds with [`OrderedIndexMode::Off`] when
+    /// the read's budget runs out. A read without a budget stays as it is.
+    pub(super) async fn with_sort_fallback(
+        &self,
+        ordered: Arc<dyn ExecutionPlan>,
+        residual: &ResidualRead,
+        session: Option<&dyn Session>,
+        native_execution: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>, Error> {
+        if residual.budget.is_none() {
+            return Ok(ordered);
+        }
+        let mut sorted = self.clone();
+        sorted.ordered_index(OrderedIndexMode::Off);
+        let sorted = match session {
+            Some(session) => sorted.create_plan_with_session(session).await?,
+            None if native_execution => sorted.create_native_plan().await?,
+            None => sorted.create_plan().await?,
+        };
+        Ok(Arc::new(OrderedFallbackExec::try_new(
+            ordered,
+            sorted,
+            residual.limit,
+        )?))
     }
 
     async fn is_ordered_index(&self, column: &str, index: &IndexMetadata) -> crate::Result<bool> {
