@@ -67,6 +67,7 @@ use crate::io::exec::{
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
+use super::ordered::OrderedRead;
 use super::source::TakeOperation;
 use super::{
     ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
@@ -1118,7 +1119,7 @@ impl Scanner {
         Box::pin(self.create_plan_impl(None, false).map_ok(|(plan, _)| plan))
     }
 
-    fn create_native_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
+    pub(super) fn create_native_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
         Box::pin(self.create_plan_impl(None, true).map_ok(|(plan, _)| plan))
     }
 
@@ -1204,6 +1205,7 @@ impl Scanner {
         };
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
+        let mut residual_read = None;
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
         let mut plan: Arc<dyn ExecutionPlan> = match (
             &self.nearest,
@@ -1246,9 +1248,10 @@ impl Scanner {
                         .unwrap_or(ExprFilterPlan::default());
                     self.take_source(take_op, &filter_plan.expr_filter_plan)
                         .await?
-                } else if let Some(ordered_read) = ordered_read {
+                } else if let Some(OrderedRead { scan, residual }) = ordered_read {
                     is_index_ordered = true;
-                    ordered_read
+                    residual_read = residual;
+                    scan
                 } else {
                     let planned_read = self
                         .filtered_read_source(
@@ -1389,6 +1392,9 @@ impl Scanner {
 
         // Filter
         plan = filter_plan.refine_filter(plan, self, session).await?;
+        if let Some(residual_read) = &residual_read {
+            plan = residual_read.stop_at_fetch(plan)?;
+        }
 
         // Aggregate (if set, applies aggregate and returns early)
         if let Some(agg) = &self.aggregate {
@@ -1517,6 +1523,11 @@ impl Scanner {
         }
         for rule in optimizer.rules {
             plan = rule.optimize(plan, &options)?;
+        }
+        if let Some(residual_read) = &residual_read {
+            plan = self
+                .with_sort_fallback(plan, residual_read, session, native_execution)
+                .await?;
         }
 
         Ok((plan, ordered_index_decline))

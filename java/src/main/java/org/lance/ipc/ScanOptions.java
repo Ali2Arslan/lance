@@ -31,11 +31,15 @@ public class ScanOptions {
   public enum OrderedIndexMode {
     /** Always sort. */
     OFF("off"),
-    /** Read the index in key order when it can serve the orderings, and sort otherwise. */
+    /**
+     * Read the index in key order when it can serve the orderings. Sort instead when it cannot, or
+     * when a filter selects only a few rows.
+     */
     AUTO("auto"),
     /**
-     * Read the index in key order as {@link #AUTO} does, and throw {@link IllegalArgumentException}
-     * when the scan cannot.
+     * Read the index in key order, and throw {@link IllegalArgumentException} when the scan cannot.
+     * The read never sorts instead, so a filter that keeps few rows can make it read the whole
+     * index.
      */
     REQUIRED("required");
 
@@ -1100,13 +1104,53 @@ public class ScanOptions {
      *
      * <p>With {@link OrderedIndexMode#AUTO}, the default, a scan with a limit that orders by one
      * column with a B-tree index reads that index in key order and stops after {@code offset +
-     * limit} live rows, instead of sorting every row. This applies when the scan has no filter or a
-     * filter that the same index answers exactly. An index named in {@link
-     * #ignoredScalarIndices(List)} never serves the read. {@link OrderedIndexMode#OFF} always
-     * sorts. {@link OrderedIndexMode#REQUIRED} plans as {@code AUTO} does, but when the scan cannot
-     * serve the column orderings from an index, it throws {@link IllegalArgumentException} instead
-     * of sorting. The message says why, for example that the scan has no limit. A scan without
-     * column orderings is not affected. Other uses of scalar indices are not affected.
+     * limit} live rows, instead of sorting every row. When an exact scalar index filter selects
+     * only a few rows, {@code AUTO} can take and sort those rows without scanning the ordering
+     * index. The read merges in the sorted rows of fragments that the index does not cover. An
+     * index named in {@link #ignoredScalarIndices(List)} never serves the read. {@link
+     * OrderedIndexMode#OFF} always sorts. {@link OrderedIndexMode#REQUIRED} skips the take of a few
+     * rows, and when the scan cannot serve the column orderings from an index, it throws {@link
+     * IllegalArgumentException} instead of sorting. The message says why, for example that the scan
+     * has no limit. A scan without column orderings is not affected. Other uses of scalar indices
+     * are not affected.
+     *
+     * <p>The read applies the scan's filter before the limit, in two parts. Exact searches of
+     * scalar indices run inside the scan. One search of the order column's index, joined to the
+     * rest of the filter by {@code AND}, prunes that index, and the other searches select the rows
+     * the scan may emit. The rest of the filter is a residual, which a filter above the scan
+     * applies to each row the scan emits. The residual is the whole filter when one of its index
+     * searches is inexact. {@code AUTO} takes a residual only when the filter searches no index, or
+     * searches the order column's index once. Beside any other index search it sorts, because the
+     * sort can use that search to read fewer rows. With a residual, the read does not stop after
+     * {@code offset + limit} rows. It stops when the residual has kept that many. Fragments that
+     * the index does not cover are read with the whole filter and merged in. With {@link
+     * #fastSearch(boolean)}, the read skips the fragments that an index the filter searches does
+     * not cover, as the sort does, also when the read does not ask that index.
+     *
+     * <p>With a residual, {@code AUTO} gives the scan a budget of rows to emit: one for every 1,024
+     * live rows of the dataset, and at least four for each row of {@code offset + limit}. When the
+     * filtered page has fewer than {@code limit} rows after the offset, the scan runs the plan that
+     * {@code OFF} builds and returns that plan's rows. A dataset with fewer matches than the limit
+     * takes this path too. The budget caps the rows the scan emits, not the index pages it reads,
+     * and rows merged in from fragments outside the index coverage count toward it. It does not cap
+     * the read of those fragments, which uses the whole filter before the merge. The plan that
+     * {@code OFF} builds includes those fragments too.
+     *
+     * <p>Under {@code AUTO} the scan holds the rows of the ordered read, with every projected
+     * column, until the ordered read ends. So {@code AUTO} takes a residual only when {@code offset
+     * + limit} is at most the scan's batch size ({@link #batchSize(long)}), and the scan then holds
+     * at most as many rows as one batch has. It reserves an estimate of their size in the memory
+     * pool, and when a limited pool refuses them it tries the plan that {@code OFF} builds. {@code
+     * AUTO} also sorts when the limit is above 10,000 and the scan projects, or the residual reads,
+     * a column besides the order column. {@code REQUIRED} has no budget, no batch size rule, and no
+     * limit threshold, so when the residual matches fewer rows than the page needs, the read scans
+     * the index to the end of the range that the filter selects.
+     *
+     * <p>The read declines a take by {@code _rowid}, {@code _rowaddr}, or {@code _rowoffset}, a
+     * filter that reads {@code _rowoffset} or a row version column, a volatile filter such as
+     * {@code random() < 0.5}, and a filter with an index that is older than a data overlay. Such a
+     * scan keeps the plan it has under {@code OFF}, and {@code REQUIRED} throws {@link
+     * IllegalArgumentException} for it.
      *
      * @param orderedIndex the ordered index mode. Default is {@link OrderedIndexMode#AUTO}.
      * @return Builder instance for method chaining.

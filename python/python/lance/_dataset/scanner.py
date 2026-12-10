@@ -1176,18 +1176,71 @@ class ScannerBuilder:
 
         With ``"auto"``, the default, a scan with a limit that orders by one column
         with a B-tree index reads that index in key order and stops after
-        ``offset + limit`` live rows, instead of sorting every row.  This applies
-        when the scan has no filter or a filter that the same index answers
-        exactly.  An index named in :meth:`ignored_scalar_indices` never serves
-        the read.  ``"off"`` always sorts.  ``"required"`` plans as ``"auto"``
-        does, but when the scan cannot serve ``order_by`` from an index, it raises
-        ``ValueError`` instead of sorting.  The message says why, for example that
-        the scan has no limit.  Under ``"auto"`` and ``"off"``,
-        ``explain_plan(verbose=True)`` prints the same reason after the plan.
-        Under ``"required"``, ``explain_plan`` raises the same ``ValueError`` that
-        planning does.  A scan without ``order_by`` is not affected.
-        Names are case-insensitive, and the scanner rejects any other name with a
-        ``ValueError``.  Other uses of scalar indices are not affected.
+        ``offset + limit`` live rows, instead of sorting every row.  When an exact
+        scalar index filter selects only a few rows, ``"auto"`` can take and sort
+        those rows without scanning the ordering index.  The read merges in the
+        sorted rows of fragments that the index does not cover.  An index named in
+        :meth:`ignored_scalar_indices` never serves the read.  ``"off"`` always
+        sorts.  ``"required"`` skips the take of a few rows, and when the scan
+        cannot serve ``order_by`` from an index, it raises ``ValueError`` instead
+        of sorting.  The message says why, for example that the scan has no limit.
+        Under ``"auto"`` and ``"off"``, ``explain_plan(verbose=True)`` prints the
+        same reason after the plan.  Under ``"required"``, ``explain_plan`` raises
+        the same ``ValueError`` that planning does.  A scan without ``order_by`` is
+        not affected.  Names are case-insensitive, and the scanner rejects any
+        other name with a ``ValueError``.  Other uses of scalar indices are not
+        affected.
+
+        The read applies the scan's filter before the limit, in two parts.
+        Exact searches of scalar indices run inside the scan.  One search of
+        the order column's index, joined to the rest of the filter by ``AND``,
+        prunes that index, and the other searches select the rows the scan may
+        emit.  The rest of the filter is a residual, which a filter above the
+        scan applies to each row the scan emits.  The residual is the whole
+        filter when one of its index searches is inexact.  ``"auto"`` takes a
+        residual only when the filter searches no index, or searches the order
+        column's index once.  Beside any other index search it sorts, because
+        the sort can use that search to read fewer rows.  ``explain_plan``
+        shows the residual as ``residual=`` on the ``OrderedIndexScan`` line.
+        With a residual, the read does not stop after ``offset + limit`` rows.
+        It stops when the residual has kept that many.  Fragments that the
+        index does not cover are read with the whole filter and merged in.
+        With :meth:`fast_search`, the read skips the fragments that an index
+        the filter searches does not cover, as the sort does, also when the
+        read does not ask that index.
+
+        With a residual, ``"auto"`` gives the scan a budget of rows to emit:
+        one for every 1,024 live rows of the dataset, and at least four for
+        each row of ``offset + limit``.  When the filtered page has fewer than
+        ``limit`` rows after the offset, the scan runs the plan that ``"off"``
+        builds and returns that plan's rows.  A dataset with fewer matches than
+        the limit takes this path too.  ``explain_plan`` shows that plan as the
+        second child of ``OrderedFallback``, and ``analyze_plan`` reports
+        ``ordered_fallback=true`` when the scan ran it.  The budget caps the
+        rows the scan emits, not the index pages it reads, and rows merged in
+        from fragments outside the index coverage count toward it.  It does not
+        cap the read of those fragments, which uses the whole filter before the
+        merge.  The plan that ``"off"`` builds includes those fragments too.
+
+        Under ``"auto"`` the scan holds the rows of the ordered read, with
+        every projected column, until the ordered read ends.  So ``"auto"``
+        takes a residual only when ``offset + limit`` is at most the scan's
+        batch size (:meth:`batch_size`), and the scan then holds at most as
+        many rows as one batch has.  It reserves an estimate of their size in
+        the memory pool, and when a limited pool refuses them it tries the plan
+        that ``"off"`` builds.  ``"auto"`` also sorts when the limit is above
+        10,000 and the scan projects, or the residual reads, a column besides
+        the order column.  ``"required"`` has no budget, no batch size rule,
+        and no limit threshold, so when the residual matches fewer rows than
+        the page needs, the read scans the index to the end of the range that
+        the filter selects.
+
+        The read declines a take by ``_rowid``, ``_rowaddr``, or
+        ``_rowoffset``, a filter that reads ``_rowoffset`` or a row version
+        column, a volatile filter such as ``random() < 0.5``, and a filter with
+        an index that is older than a data overlay.  Such a scan keeps the plan
+        it has under ``"off"``, and ``"required"`` raises ``ValueError`` for
+        it.
         """
         self._ordered_index = mode
         return self
