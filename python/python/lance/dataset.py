@@ -981,10 +981,16 @@ class LanceDataset(pa.dataset.Dataset):
         ordered_index: str, default None
             Whether a scan with ``order_by`` and a limit may read a B-tree index in
             key order instead of sorting.  ``"auto"``, the default, reads the index
-            when it can serve the ordering, and ``"off"`` always sorts.
-            ``"required"`` reads the index as ``"auto"`` does, and raises
-            ``ValueError`` with the reason instead of sorting when it cannot.  An index
-            named in ``ignored_scalar_indices`` never serves the read.  See
+            when it can serve the ordering, and ``"off"`` always sorts.  The read
+            applies the filter before the limit.  When part of the filter has no
+            exact index search, ``"auto"`` sorts instead if the filter also searches
+            an index other than the order column's, if ``offset + limit`` is above
+            the batch size, or if the read finds too few matches within its budget.
+            ``"required"`` never sorts instead.  It
+            scans the index to the end of the range the filter selects when the
+            filter matches few rows, and raises ``ValueError`` with the reason
+            when it cannot read the index.  An index named in
+            ``ignored_scalar_indices`` never serves the read.  See
             ``ScannerBuilder.ordered_index`` for more information.
         late_materialization: bool or List[str], default None
             Allows custom control over late materialization.  Late materialization
